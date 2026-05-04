@@ -1,0 +1,139 @@
+{
+  "name": "agent-ra",
+  "displayName": "Agent Ra",
+  "description": "Agentic AI coder powered by OpenRouter",
+  "version": "0.1.0",
+  "engines": {
+    "vscode": "^1.118.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:agentRa.openPanel",
+    "onCommand:agentRa.clearMemory",
+    "onCommand:agentRa.scanProject",
+    "onView:agentRaSidebarView"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agentRaSidebar",
+          "title": "Agent Ra",
+          "icon": "resources/agent-ra-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "agentRaSidebar": [
+        {
+          "type": "webview",
+          "id": "agentRaSidebarView",
+          "name": "Agent Ra",
+          "icon": "resources/agent-ra-icon.svg",
+          "contextualTitle": "Agent Ra"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "agentRa.openPanel",
+        "title": "Agent Ra: Open Chat",
+        "icon": "$(hubot)"
+      },
+      {
+        "command": "agentRa.clearMemory",
+        "title": "Agent Ra: Clear Project Memory"
+      },
+      {
+        "command": "agentRa.scanProject",
+        "title": "Agent Ra: Scan Project Files"
+      }
+    ],
+    "configuration": {
+      "title": "Agent Ra",
+      "properties": {
+        "agentRa.apiKey": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Your **OpenRouter API Key** — get one at [openrouter.ai/keys](https://openrouter.ai/keys)",
+          "scope": "application"
+        },
+        "agentRa.model": {
+          "type": "string",
+          "default": "openrouter/free",
+          "markdownDescription": "OpenRouter model ID. For free access use `openrouter/free`, which routes to currently available free models.",
+          "scope": "application"
+        },
+        "agentRa.allowTerminal": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow Agent Ra to run terminal commands without asking each time (still shows a confirm prompt per command)",
+          "scope": "workspace"
+        },
+        "agentRa.maxTokens": {
+          "type": "number",
+          "default": 4096,
+          "description": "Maximum tokens per AI response",
+          "scope": "application"
+        },
+        "agentRa.contextFiles": {
+          "type": "number",
+          "default": 50,
+          "description": "Max number of project files to include in context when scanning",
+          "scope": "workspace"
+        }
+      }
+    },
+    "menus": {
+      "editor/title": [
+        {
+          "command": "agentRa.openPanel",
+          "group": "navigation@99"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "agentRa.openPanel",
+          "group": "agentRa"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "agentRa.openPanel",
+        "key": "ctrl+shift+a",
+        "mac": "cmd+shift+a"
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run package",
+    "compile": "npm run check-types && npm run lint && node esbuild.js",
+    "watch": "npm-run-all -p watch:*",
+    "watch:esbuild": "node esbuild.js --watch",
+    "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",
+    "package": "npm run check-types && npm run lint && node esbuild.js --production",
+    "compile-tests": "tsc -p . --outDir out",
+    "watch-tests": "tsc -p . -w --outDir out",
+    "pretest": "npm run compile-tests && npm run compile && npm run lint",
+    "check-types": "tsc --noEmit",
+    "lint": "eslint src",
+    "test": "vscode-test"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.118.0",
+    "@types/mocha": "^10.0.10",
+    "@types/node": "22.x",
+    "typescript-eslint": "^8.56.1",
+    "eslint": "^9.39.3",
+    "esbuild": "^0.27.3",
+    "npm-run-all": "^4.1.5",
+    "typescript": "^5.9.3",
+    "@vscode/test-cli": "^0.0.12",
+    "@vscode/test-electron": "^2.5.2"
+  }
+}

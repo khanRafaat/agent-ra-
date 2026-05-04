@@ -1,0 +1,252 @@
+import * as vscode from "vscode";
+import * as fs from "fs";
+import * as path from "path";
+
+export interface ProjectMemory {
+  projectName: string;
+  summary: string;
+  techStack: string[];
+  facts: string[];
+  files: string[];
+  lastUpdated: string;
+}
+
+const CONTEXT_DIR = ".agent-ra";
+const CONTEXT_FILE = "memory.json";
+const PROPOSALS_DIR = "proposals";
+
+export class ContextManager {
+  private contextDir: string;
+  private contextFilePath: string;
+  private workspaceRoot: string;
+
+  constructor() {
+    this.workspaceRoot =
+      vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || "";
+    this.contextDir = path.join(this.workspaceRoot, CONTEXT_DIR);
+    this.contextFilePath = path.join(this.contextDir, CONTEXT_FILE);
+  }
+
+  private ensureDir(): void {
+    if (!fs.existsSync(this.contextDir)) {
+      fs.mkdirSync(this.contextDir, { recursive: true });
+      // Write a .gitignore inside the folder
+      fs.writeFileSync(path.join(this.contextDir, ".gitignore"), "*\n");
+    }
+  }
+
+  loadMemory(): ProjectMemory {
+    this.ensureDir();
+    if (fs.existsSync(this.contextFilePath)) {
+      try {
+        const raw = fs.readFileSync(this.contextFilePath, "utf-8");
+        return JSON.parse(raw) as ProjectMemory;
+      } catch {
+        return this.defaultMemory();
+      }
+    }
+    return this.defaultMemory();
+  }
+
+  private defaultMemory(): ProjectMemory {
+    return {
+      projectName: path.basename(this.workspaceRoot) || "unknown",
+      summary: "",
+      techStack: [],
+      facts: [],
+      files: [],
+      lastUpdated: new Date().toISOString(),
+    };
+  }
+
+  saveMemory(mem: ProjectMemory): void {
+    this.ensureDir();
+    mem.lastUpdated = new Date().toISOString();
+    fs.writeFileSync(this.contextFilePath, JSON.stringify(mem, null, 2));
+  }
+
+  addFact(fact: string): void {
+    const mem = this.loadMemory();
+    const entry = `[${new Date().toLocaleString()}] ${fact}`;
+    mem.facts.push(entry);
+    // Keep only the last 80 facts
+    if (mem.facts.length > 80) {
+      mem.facts = mem.facts.slice(-80);
+    }
+    this.saveMemory(mem);
+  }
+
+  clearMemory(): void {
+    const mem = this.loadMemory();
+    mem.facts = [];
+    mem.summary = "";
+    mem.techStack = [];
+    mem.files = [];
+    this.saveMemory(mem);
+  }
+
+  async scanFiles(): Promise<string[]> {
+    const config = vscode.workspace.getConfiguration("agentRa");
+    const maxFiles = config.get<number>("contextFiles", 50);
+
+    const uris = await vscode.workspace.findFiles(
+      "**/*.{ts,tsx,js,jsx,py,java,cpp,c,cs,go,rs,rb,php,html,css,scss,json,md,yaml,yml,env.example,toml}",
+      "**/{node_modules,.git,dist,build,out,.next,__pycache__}/**",
+      maxFiles
+    );
+
+    const files = uris.map((u) =>
+      vscode.workspace.asRelativePath(u.fsPath)
+    );
+
+    // Save to memory
+    const mem = this.loadMemory();
+    mem.files = files;
+    this.saveMemory(mem);
+
+    return files;
+  }
+
+  readFile(relativePath: string): string {
+    try {
+      const fullPath = this.resolveWorkspacePath(relativePath);
+      if (!fs.existsSync(fullPath)) {
+        return `ERROR: File not found: ${relativePath}`;
+      }
+      const stat = fs.statSync(fullPath);
+      if (stat.size > 200 * 1024) {
+        return `ERROR: File too large to read (${Math.round(stat.size / 1024)}KB). Max 200KB.`;
+      }
+      return fs.readFileSync(fullPath, "utf-8");
+    } catch (e: unknown) {
+      const message = e instanceof Error ? e.message : String(e);
+      return `ERROR reading ${relativePath}: ${message}`;
+    }
+  }
+
+  stageProposal(relativePath: string, content: string): { uri?: vscode.Uri; error?: string } {
+    try {
+      this.resolveWorkspacePath(relativePath);
+      const proposalDir = path.join(this.contextDir, PROPOSALS_DIR);
+      fs.mkdirSync(proposalDir, { recursive: true });
+
+      const safeName = relativePath.replace(/[\\/:*?"<>|]/g, "_");
+      const proposalPath = path.join(
+        proposalDir,
+        `${Date.now()}-${safeName || "proposal"}`
+      );
+      fs.writeFileSync(proposalPath, content, "utf-8");
+      return { uri: vscode.Uri.file(proposalPath) };
+    } catch (e: unknown) {
+      const message = e instanceof Error ? e.message : String(e);
+      return { error: `ERROR: ${message}` };
+    }
+  }
+
+  writeFile(relativePath: string, content: string): string {
+    try {
+      const fullPath = this.resolveWorkspacePath(relativePath);
+      fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+      fs.writeFileSync(fullPath, content, "utf-8");
+      return `OK`;
+    } catch (e: unknown) {
+      const message = e instanceof Error ? e.message : String(e);
+      return `ERROR: ${message}`;
+    }
+  }
+
+  getWorkspaceRoot(): string {
+    return this.workspaceRoot;
+  }
+
+  getFileUri(relativePath: string): vscode.Uri {
+    return vscode.Uri.file(this.resolveWorkspacePath(relativePath));
+  }
+
+  getEmptyFileUri(relativePath: string): vscode.Uri {
+    const proposalDir = path.join(this.contextDir, PROPOSALS_DIR);
+    fs.mkdirSync(proposalDir, { recursive: true });
+
+    const safeName = relativePath.replace(/[\\/:*?"<>|]/g, "_");
+    const emptyPath = path.join(proposalDir, `${Date.now()}-${safeName}.empty`);
+    fs.writeFileSync(emptyPath, "", "utf-8");
+    return vscode.Uri.file(emptyPath);
+  }
+
+  fileExists(relativePath: string): boolean {
+    try {
+      return fs.existsSync(this.resolveWorkspacePath(relativePath));
+    } catch {
+      return false;
+    }
+  }
+
+  private resolveWorkspacePath(relativePath: string): string {
+    if (!this.workspaceRoot) {
+      throw new Error("No workspace folder is open.");
+    }
+
+    const fullPath = path.resolve(this.workspaceRoot, relativePath);
+    const relative = path.relative(this.workspaceRoot, fullPath);
+    if (relative.startsWith("..") || path.isAbsolute(relative)) {
+      throw new Error(`Path escapes the workspace: ${relativePath}`);
+    }
+
+    return fullPath;
+  }
+
+  buildSystemPrompt(): string {
+    const mem = this.loadMemory();
+    const recentFacts = mem.facts.slice(-20).join("\n") || "  (none yet)";
+    const fileList =
+      mem.files.length > 0 ? mem.files.join("\n") : "  (not scanned yet — ask me to scan)";
+    const techStack =
+      mem.techStack.length > 0 ? mem.techStack.join(", ") : "unknown";
+
+    return `You are Agent Ra, an expert agentic AI coding assistant embedded inside VS Code.
+
+━━ PROJECT CONTEXT ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Project : ${mem.projectName}
+Summary : ${mem.summary || "(not set yet)"}
+Tech    : ${techStack}
+
+━━ MEMORY (recent facts) ━━━━━━━━━━━━━━━━━━━━━━━
+${recentFacts}
+
+━━ PROJECT FILES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+${fileList}
+
+━━ YOUR TOOLS ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Use these exact tags in your response — the extension executes them automatically:
+
+  <READ_FILE path="src/index.ts"/>
+      → reads a file and shows you the content
+
+  <WRITE_FILE path="src/index.ts">
+  full file content here
+  </WRITE_FILE>
+      → proposes a full-file replacement; the user reviews a diff and must accept before it is written
+
+  <RUN_COMMAND>npm install express</RUN_COMMAND>
+      → runs a terminal command (user confirms first)
+
+  <REMEMBER>fact to store in memory</REMEMBER>
+      → saves a key fact to persistent project memory
+
+  <SCAN_FILES/>
+      → scans and lists all project files
+
+━━ RULES ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+- Tool tags are private control protocol. Do not explain tool tags to the user.
+- When the user asks to update, edit, fix, refactor, create, or delete code/files, act now.
+- Do not ask "should I proceed" for explicit edit requests. The extension already asks the user to review proposed writes.
+- Always READ a file before editing it.
+- After reading the needed file content for an edit request, emit <WRITE_FILE> with the complete replacement file.
+- Write COMPLETE file contents — never use "..." or placeholders.
+- Proposed writes are reviewed by the user before being applied.
+- Use <REMEMBER> for tech stack, architecture decisions, file purposes.
+- Prefer reading the exact files named by the user before scanning the whole project.
+- Scan only when the target files are unclear.
+- Be concise in explanations — let the code speak.`;
+  }
+}
