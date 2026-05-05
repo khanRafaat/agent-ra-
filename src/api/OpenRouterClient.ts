@@ -32,7 +32,7 @@ function getConfig() {
 
 export async function callOpenRouter(
   messages: Message[],
-  onChunk: (text: string) => void
+  onChunk: (text: string, isReasoning: boolean) => void
 ): Promise<string> {
   const { apiKey, model, maxTokens } = getConfig();
 
@@ -76,7 +76,6 @@ export async function callOpenRouter(
   const decoder = new TextDecoder();
   let buffer = "";
   let fullText = "";
-  let reasoningStarted = false;
 
   while (true) {
     const { done, value } = await reader.read();
@@ -106,17 +105,12 @@ export async function callOpenRouter(
         }
 
         if (chunk.reasoning) {
-          const text = reasoningStarted
-            ? chunk.reasoning
-            : `Thinking:\n${chunk.reasoning}`;
-          reasoningStarted = true;
-          fullText += text;
-          onChunk(text);
+          onChunk(chunk.reasoning, true);
         }
 
         if (chunk.content) {
           fullText += chunk.content;
-          onChunk(chunk.content);
+          onChunk(chunk.content, false);
         }
       }
     }
@@ -158,7 +152,7 @@ function parseStreamChunk(data: string): { content: string; reasoning: string } 
 
 async function readJsonCompletion(
   response: Response,
-  onChunk: (text: string) => void
+  onChunk: (text: string, isReasoning: boolean) => void
 ): Promise<string> {
   const parsed = await response.json() as {
     choices?: Array<{ message?: { content?: string } }>;
@@ -169,7 +163,7 @@ async function readJsonCompletion(
     throw new Error("OpenRouter returned an empty response.");
   }
 
-  onChunk(fullText);
+  onChunk(fullText, false);
   return fullText;
 }
 

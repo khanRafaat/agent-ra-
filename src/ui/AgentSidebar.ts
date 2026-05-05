@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { AgentEvent, AgentRunner } from "../agent/AgentRunner";
-import { DEFAULT_MODEL, getModelName } from "../api/OpenRouterClient";
+import { getModelName } from "../api/OpenRouterClient";
 
 interface AgentSidebarMessage {
   type: string;
@@ -8,9 +8,10 @@ interface AgentSidebarMessage {
   apiKey?: string;
   model?: string;
   proposalId?: string;
+  level?: string;
 }
 
-export class AgentSidebarProvider implements vscode.WebviewViewProvider {
+export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.Disposable {
   public static readonly viewType = "agentRaSidebarView";
   public static currentProvider: AgentSidebarProvider | undefined;
 
@@ -18,233 +19,158 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider {
   private readonly runner = new AgentRunner();
   private readonly disposables: vscode.Disposable[] = [];
 
-  constructor(private readonly extensionUri: vscode.Uri) {
+  constructor(
+    private readonly extensionUri: vscode.Uri,
+    private readonly logChannel?: vscode.OutputChannel
+  ) {
     AgentSidebarProvider.currentProvider = this;
   }
 
-  resolveWebviewView(webviewView: vscode.WebviewView): void {
+  public dispose(): void {
+    this.runner.dispose();
+    this.disposables.forEach((d) => { d.dispose(); });
+  }
+
+  public resolveWebviewView(webviewView: vscode.WebviewView): void {
     this.view = webviewView;
+    this.logChannel?.appendLine("[Host] Webview resolved");
 
     webviewView.webview.options = {
       enableScripts: true,
       localResourceRoots: [this.extensionUri],
     };
+
     webviewView.webview.html = this.buildHtml();
 
-    webviewView.webview.onDidReceiveMessage(
-      async (msg: AgentSidebarMessage) => {
-        switch (msg.type) {
-          case "ready":
-            this.postSettings();
-            break;
-          case "chat":
-            await this.handleChat(msg.text || "");
-            break;
-          case "clearMemory":
-            this.clearMemory();
-            break;
-          case "scanProject":
-            await this.scanProject();
-            break;
-          case "requestSettings":
-            this.postSettings();
-            break;
-          case "updateSettings":
-            await this.updateSettings(msg);
-            break;
-          case "openSettingsPage":
-            await vscode.commands.executeCommand(
-              "workbench.action.openSettings",
-              "agentRa"
-            );
-            break;
-          case "openFile":
-            await this.openFile(msg.text);
-            break;
-          case "openProposal":
-            await this.openProposal(msg.proposalId);
-            break;
-          case "acceptProposal":
-            await this.acceptProposal(msg.proposalId);
-            break;
-          case "rejectProposal":
-            this.rejectProposal(msg.proposalId);
-            break;
-          case "openTerminal":
-            this.runner.showTerminal();
-            break;
+    webviewView.webview.onDidReceiveMessage(async (msg: AgentSidebarMessage) => {
+      this.logChannel?.appendLine(`[Host] Received: ${msg.type}`);
+      switch (msg.type) {
+        case "ready":
+          this.postSettings();
+          break;
+        case "log":
+          this.logChannel?.appendLine(`[Webview ${msg.level || "INFO"}] ${msg.text}`);
+          break;
+        case "chat":
+          await this.handleChat(msg.text || "");
+          break;
+        case "clearMemory":
+          this.clearMemory();
+          break;
+        case "scanProject":
+          await this.scanProject();
+          break;
+        case "requestSettings":
+          this.postSettings();
+          break;
+        case "updateSettings":
+          await this.updateSettings(msg);
+          break;
+        case "openSettingsPage":
+          await vscode.commands.executeCommand("workbench.action.openSettings", "agentRa");
+          break;
+        case "openFile":
+          if (msg.text) {
+            this.openFile(msg.text);
+          }
+          break;
+        case "openProposal":
+          await this.runner.openProposal(msg.proposalId);
+          break;
+        case "acceptProposal": {
+          const acc = await this.runner.acceptProposal(msg.proposalId);
+          this.postMessage({ type: "action", action: "write", path: acc.path, success: acc.success, proposalId: msg.proposalId });
+          break;
         }
-      },
-      undefined,
-      this.disposables
-    );
-
-    vscode.workspace.onDidChangeConfiguration(
-      (event) => {
-        if (event.affectsConfiguration("agentRa")) {
-          this.postMessage({ type: "modelUpdate", model: getModelName() });
+        case "rejectProposal": {
+          const rej = this.runner.rejectProposal(msg.proposalId);
+          this.postMessage({ type: "action", action: "write", path: rej.path, success: false, proposalId: msg.proposalId });
+          break;
         }
-      },
-      undefined,
-      this.disposables
-    );
+        case "generateReadme":
+          await this.runner.generateReadme((event: AgentEvent) => {
+            this.handleAgentEvent(event);
+          });
+          break;
+      }
+    }, undefined, this.disposables);
   }
 
-  clearMemory(): void {
+  public clearMemory(): void {
     this.runner.clearHistory();
     this.postMessage({ type: "cleared" });
   }
 
-  async scanProject(): Promise<void> {
+  public async scanProject(): Promise<void> {
     this.postMessage({ type: "scanning" });
     const files = await this.runner.scanProject();
     this.postMessage({ type: "scanned", count: files.length });
   }
 
-  dispose(): void {
-    this.runner.dispose();
-    this.disposables.forEach((disposable) => disposable.dispose());
-    if (AgentSidebarProvider.currentProvider === this) {
-      AgentSidebarProvider.currentProvider = undefined;
-    }
-  }
-
   private async handleChat(userMessage: string): Promise<void> {
-    const trimmed = userMessage.trim();
-    if (!trimmed) {
-      this.postMessage({ type: "done" });
+    if (!userMessage.trim()) {
       return;
     }
-
     this.postMessage({ type: "thinking" });
-
-    await this.runner.chat(trimmed, (event: AgentEvent) => {
-      switch (event.type) {
-        case "chunk":
-          this.postMessage({ type: "chunk", text: event.text });
-          break;
-        case "file_read":
-          this.postAction("read", event);
-          break;
-        case "file_proposed":
-          this.postAction("propose", event);
-          break;
-        case "file_write":
-          this.postAction("write", event);
-          break;
-        case "command_run":
-          this.postAction("run", event);
-          break;
-        case "command_output":
-          this.postAction("terminalOutput", event);
-          break;
-        case "command_request":
-          this.postAction("terminal", event);
-          break;
-        case "remember":
-          this.postAction("remember", event);
-          break;
-        case "scan":
-          this.postAction("scan", event);
-          break;
-        case "status":
-          this.postMessage({ type: "status", text: event.text });
-          break;
-        case "error":
-          this.postMessage({ type: "error", text: event.text });
-          break;
-        case "done":
-          this.postMessage({ type: "done" });
-          break;
-      }
-    });
+    await this.runner.chat(userMessage, (event: AgentEvent) => this.handleAgentEvent(event));
   }
 
-  private postAction(action: string, event: AgentEvent): void {
-    this.postMessage({
-      type: "action",
-      action,
-      path: event.path,
-      text: event.text,
-      success: event.success,
-      proposalId: event.proposalId,
-      commandId: event.commandId,
-      durationMs: event.durationMs,
-      exitCode: event.exitCode,
-    });
-  }
-
-  private async openProposal(proposalId: string | undefined): Promise<void> {
-    const opened = await this.runner.openProposal(proposalId);
-    if (!opened) {
-      this.postMessage({
-        type: "error",
-        text: "This file preview is no longer available.",
-      });
+  private handleAgentEvent(event: AgentEvent): void {
+    switch (event.type) {
+      case "chunk":
+        this.postMessage({ type: "chunk", text: event.text });
+        break;
+      case "reasoning":
+        this.postMessage({ type: "reasoning", text: event.text });
+        break;
+      case "status":
+        this.postMessage({ type: "status", text: event.text });
+        break;
+      case "error":
+        this.postMessage({ type: "error", text: event.text });
+        break;
+      case "done":
+        this.postMessage({ type: "done" });
+        break;
+      default:
+        this.postMessage({
+          type: "action",
+          action: event.type,
+          path: event.path,
+          text: event.text,
+          success: event.success,
+          proposalId: event.proposalId,
+        });
     }
-  }
-
-  private async acceptProposal(proposalId: string | undefined): Promise<void> {
-    const result = await this.runner.acceptProposal(proposalId);
-    this.postMessage({
-      type: "action",
-      action: "write",
-      path: result.path,
-      success: result.success,
-      proposalId,
-    });
-    if (!result.success && result.error) {
-      this.postMessage({ type: "error", text: result.error });
-    }
-  }
-
-  private rejectProposal(proposalId: string | undefined): void {
-    const result = this.runner.rejectProposal(proposalId);
-    this.postMessage({
-      type: "action",
-      action: "write",
-      path: result.path,
-      success: false,
-      proposalId,
-    });
-    if (!result.success && result.error) {
-      this.postMessage({ type: "error", text: result.error });
-    }
-  }
-
-  private async updateSettings(msg: AgentSidebarMessage): Promise<void> {
-    const config = vscode.workspace.getConfiguration("agentRa");
-    const apiKey = typeof msg.apiKey === "string" ? msg.apiKey.trim() : "";
-    if (apiKey) {
-      await config.update("apiKey", apiKey, vscode.ConfigurationTarget.Global);
-    }
-    if (typeof msg.model === "string") {
-      await config.update("model", msg.model, vscode.ConfigurationTarget.Global);
-      this.postMessage({ type: "modelUpdate", model: msg.model });
-    }
-    this.postMessage({ type: "settingsSaved" });
   }
 
   private postSettings(): void {
     const config = vscode.workspace.getConfiguration("agentRa");
     this.postMessage({
       type: "settings",
-      hasApiKey: Boolean(config.get<string>("apiKey", "").trim()),
-      apiKey: "",
+      hasApiKey: !!config.get<string>("apiKey", ""),
       model: getModelName(),
     });
   }
 
-  private async openFile(relativePath: string | undefined): Promise<void> {
-    if (!relativePath) {
-      return;
+  private async updateSettings(msg: AgentSidebarMessage): Promise<void> {
+    const config = vscode.workspace.getConfiguration("agentRa");
+    if (msg.apiKey) {
+      await config.update("apiKey", msg.apiKey, vscode.ConfigurationTarget.Global);
     }
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    if (!workspaceRoot) {
-      return;
+    if (msg.model) {
+      await config.update("model", msg.model, vscode.ConfigurationTarget.Global);
     }
-    const uri = vscode.Uri.file(`${workspaceRoot}/${relativePath}`);
-    await vscode.window.showTextDocument(uri).then(() => {}, () => {});
+    this.postSettings();
+    this.postMessage({ type: "settingsSaved" });
+  }
+
+  private async openFile(rel: string): Promise<void> {
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (root) {
+      const uri = vscode.Uri.file(`${root}/${rel}`);
+      await vscode.window.showTextDocument(uri);
+    }
   }
 
   private postMessage(msg: Record<string, unknown>): void {
@@ -252,599 +178,621 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider {
   }
 
   private buildHtml(): string {
-    const model = getModelName();
-    return /* html */ `<!DOCTYPE html>
+    return `<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Agent Ra</title>
+<meta charset="UTF-8">
 <style>
-  *, *::before, *::after { box-sizing: border-box; }
-  body {
-    margin: 0;
-    height: 100vh;
-    overflow: hidden;
-    color: var(--vscode-foreground);
-    background: var(--vscode-sideBar-background);
-    font: 12px var(--vscode-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  :root {
+    --accent: #007acc;
+    --bg: var(--vscode-sideBar-background);
+    --fg: var(--vscode-foreground);
+    --input-bg: var(--vscode-input-background);
+    --input-fg: var(--vscode-input-foreground);
+    --border: var(--vscode-widget-border);
   }
-  #app { height: 100vh; display: flex; flex-direction: column; }
-  #topbar {
+  body { 
+    font-family: var(--vscode-font-family); 
+    color: var(--fg); 
+    background: var(--bg); 
+    padding: 0; 
+    margin: 0; 
+    display: flex; 
+    flex-direction: column; 
+    height: 100vh; 
+    overflow: hidden;
+  }
+  
+  /* Header */
+  #header {
+    padding: 12px 16px;
+    background: var(--vscode-sideBarSectionHeader-background);
+    border-bottom: 1px solid var(--border);
     display: flex;
-    align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 8px;
-    border-bottom: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-panel-border));
+    align-items: center;
+    z-index: 10;
   }
-  #brand { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-  #brand strong { font-size: 12px; font-weight: 600; }
-  #model {
-    color: var(--vscode-descriptionForeground);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-width: 170px;
-    font-size: 10px;
+  .title { font-weight: 600; font-size: 12px; letter-spacing: 0.5px; display: flex; align-items: center; gap: 6px; }
+  .title-icon { width: 14px; height: 14px; opacity: 0.9; }
+  .header-actions { display: flex; gap: 8px; }
+  .icon-btn { 
+    background: none; border: none; color: var(--fg); opacity: 0.6; cursor: pointer; padding: 4px; border-radius: 4px;
+    display: flex; align-items: center; justify-content: center; transition: all 0.2s;
   }
-  #tools { display: flex; gap: 4px; flex-shrink: 0; }
-  button {
-    border: 1px solid var(--vscode-button-border, transparent);
-    border-radius: 4px;
-    background: var(--vscode-button-secondaryBackground);
-    color: var(--vscode-button-secondaryForeground);
-    cursor: pointer;
-    font: inherit;
-  }
-  button:hover:not(:disabled) { background: var(--vscode-button-secondaryHoverBackground); }
-  button:disabled { cursor: not-allowed; opacity: 0.55; }
-  .icon-btn { width: 27px; height: 27px; display: grid; place-items: center; }
-  .primary-btn {
-    background: var(--vscode-button-background);
-    color: var(--vscode-button-foreground);
-  }
-  .danger-btn {
-    color: var(--vscode-errorForeground);
-  }
-  #settings {
-    display: none;
-    gap: 8px;
-    padding: 10px 8px;
-    border-bottom: 1px solid var(--vscode-panel-border);
-    background: var(--vscode-editor-background);
-  }
-  #settings.visible { display: grid; }
-  label { color: var(--vscode-descriptionForeground); font-size: 11px; }
-  input, select, textarea {
-    width: 100%;
-    border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
-    border-radius: 4px;
-    background: var(--vscode-input-background);
-    color: var(--vscode-input-foreground);
-    font: inherit;
-  }
-  input, select { padding: 6px; }
-  #settings-row { display: flex; gap: 6px; }
-  #settings-row button { padding: 5px 8px; }
-  #settings-status, #key-status { color: var(--vscode-descriptionForeground); font-size: 11px; }
-  #messages {
-    flex: 1;
-    overflow-y: auto;
-    padding: 10px 8px;
+  .icon-btn:hover { opacity: 1; background: var(--vscode-toolbar-hoverBackground); }
+  
+  /* Messages Area */
+  #messages { 
+    flex: 1; 
+    overflow-y: auto; 
+    padding: 16px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
   }
-  .msg { display: flex; flex-direction: column; gap: 5px; }
-  .msg.user { align-items: flex-end; }
-  .bubble {
-    max-width: 100%;
-    padding: 8px 9px;
-    border-radius: 6px;
-    line-height: 1.45;
-    white-space: pre-wrap;
+  .msg { max-width: 90%; }
+  .msg.user { align-self: flex-end; }
+  .msg.assistant { align-self: flex-start; }
+  .bubble { 
+    padding: 8px 12px; 
+    border-radius: 8px; 
+    font-size: 13px; 
+    line-height: 1.5;
     word-break: break-word;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
   }
-  .user .bubble {
-    max-width: 92%;
-    background: var(--vscode-button-background);
-    color: var(--vscode-button-foreground);
+  .user .bubble { 
+    background: var(--vscode-button-background); 
+    color: var(--vscode-button-foreground); 
+    border-bottom-right-radius: 2px;
   }
-  .assistant .bubble {
-    width: 100%;
-    background: var(--vscode-editor-inactiveSelectionBackground);
+  .assistant .bubble { 
+    background: var(--vscode-editor-background); 
+    color: var(--fg); 
+    border: 1px solid var(--border);
+    border-bottom-left-radius: 2px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.1);
   }
-  .assistant .bubble.pending { color: var(--vscode-descriptionForeground); }
-  .bubble code {
-    font-family: var(--vscode-editor-font-family, monospace);
-    background: var(--vscode-textCodeBlock-background);
-    padding: 1px 4px;
-    border-radius: 3px;
+
+  /* Composer */
+  #composer-container {
+    padding: 12px 16px 20px;
+    background: var(--bg);
+    border-top: 1px solid var(--border);
   }
-  .bubble pre {
-    overflow-x: auto;
+  #composer { 
+    background: var(--input-bg); 
+    border: 1px solid var(--vscode-input-border); 
+    border-radius: 6px; 
     padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: border-color 0.2s;
+  }
+  #composer:focus-within { border-color: var(--vscode-focusBorder); }
+  textarea { 
+    width: 100%; 
+    background: transparent; 
+    color: var(--input-fg); 
+    border: none; 
+    outline: none; 
+    resize: none; 
+    min-height: 40px; 
+    font-family: inherit;
+    font-size: 13px;
+  }
+  .composer-footer { display: flex; justify-content: space-between; align-items: center; }
+  .model-select {
+    background: transparent;
+    color: var(--input-fg);
+    border: 1px solid var(--border);
     border-radius: 4px;
-    background: var(--vscode-textCodeBlock-background);
+    font-size: 10px;
+    padding: 2px 4px;
+    opacity: 0.7;
+    font-family: var(--vscode-editor-font-family);
+    outline: none;
+    cursor: pointer;
+    max-width: 200px;
   }
-  .actions { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
-  .chip {
-    border: 1px solid var(--vscode-panel-border);
-    border-radius: 999px;
-    color: var(--vscode-descriptionForeground);
-    padding: 3px 7px;
+  .model-select:hover, .model-select:focus {
+    opacity: 1;
+    border-color: var(--vscode-focusBorder);
+  }
+  .model-select option {
+    background: var(--bg);
+    color: var(--fg);
+  }
+  #send { 
+    background: var(--vscode-button-background); 
+    color: var(--vscode-button-foreground); 
+    border: none; 
+    padding: 4px 12px; 
+    border-radius: 4px; 
+    font-weight: 500;
+    font-size: 12px;
+  }
+  #send:hover { background: var(--vscode-button-hoverBackground); }
+  #send:disabled { opacity: 0.5; cursor: not-allowed; }
+
+  /* Settings Panel Overlay */
+  #settings-panel {
+    position: absolute;
+    top: 50px;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: var(--bg);
+    z-index: 20;
+    padding: 20px;
+    display: none;
+    flex-direction: column;
+    gap: 16px;
+    animation: slideIn 0.2s ease-out;
+  }
+  @keyframes slideIn { from { transform: translateY(10px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+  .setting-item { display: flex; flex-direction: column; gap: 6px; }
+  .setting-label { font-size: 11px; font-weight: 600; text-transform: uppercase; opacity: 0.7; }
+  .setting-input { 
+    background: var(--input-bg); 
+    color: var(--input-fg); 
+    border: 1px solid var(--vscode-input-border); 
+    padding: 6px 10px; 
+    border-radius: 4px;
+    font-size: 13px;
+  }
+  .settings-actions { display: flex; gap: 10px; margin-top: 10px; }
+  .btn-primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; padding: 6px 12px; border-radius: 4px; cursor: pointer; flex: 1; font-weight: 500; }
+  .btn-secondary { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); border: none; padding: 6px 12px; border-radius: 4px; cursor: pointer; flex: 1; font-weight: 500; }
+  .btn-primary:hover { background: var(--vscode-button-hoverBackground); }
+  .btn-secondary:hover { background: var(--vscode-button-secondaryHoverBackground); }
+
+  /* Reasoning / Thinking Block */
+  .reasoning-bubble {
     font-size: 11px;
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .chip.clickable { cursor: pointer; text-decoration: underline; text-decoration-style: dotted; }
-  .chip.status { border-style: dashed; }
-  .tool-card {
-    width: 100%;
-    border: 1px solid var(--vscode-panel-border);
-    border-radius: 8px;
+    color: var(--fg);
+    opacity: 0.8;
     background: var(--vscode-editor-background);
-    overflow: hidden;
+    border: 1px solid var(--border);
+    padding: 10px;
+    border-radius: 6px;
+    margin-bottom: 8px;
+    white-space: pre-wrap;
+    word-break: break-all;
+    overflow-wrap: anywhere;
+    display: none;
+    box-shadow: inset 0 2px 4px rgba(0,0,0,0.05);
   }
-  .tool-card.shell {
-    background: var(--vscode-textCodeBlock-background);
+  .reasoning-bubble.active { display: block; }
+  .reasoning-header { 
+    font-size: 10px; 
+    font-weight: 600;
+    text-transform: uppercase; 
+    letter-spacing: 0.5px; 
+    margin-bottom: 6px; 
+    display: inline-flex; 
+    align-items: center; 
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+    background: var(--vscode-badge-background);
+    color: var(--vscode-badge-foreground);
+    padding: 4px 8px;
+    border-radius: 12px;
+    opacity: 0.9;
+    transition: opacity 0.2s;
   }
-  .tool-card-header {
+  .reasoning-header:hover { opacity: 1; }
+  .reasoning-header .chevron { transition: transform 0.2s; }
+  .reasoning-header.expanded .chevron { transform: rotate(90deg); }
+
+  /* Tool Actions & Activity */
+  .activity-log {
+    margin: 4px 0 8px;
+    padding: 6px 10px;
+    background: rgba(0,0,0,0.2);
+    border-radius: 4px;
+    font-size: 11px;
     display: flex;
     align-items: center;
-    justify-content: space-between;
     gap: 8px;
-    padding: 7px 8px;
-    border-bottom: 1px solid var(--vscode-panel-border);
+    border-left: 2px solid var(--accent);
   }
-  .tool-title {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-weight: 600;
+  .activity-log.success { border-left-color: #48c774; }
+  .activity-log.failure { border-left-color: #ff3860; }
+  .activity-icon { font-size: 12px; }
+  .activity-text { opacity: 0.8; font-family: var(--vscode-editor-font-family); }
+
+  /* Proposal Card */
+  .proposal-card {
+    background: var(--vscode-editor-background);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 12px;
+    margin: 8px 0;
   }
-  .tool-state {
-    color: var(--vscode-descriptionForeground);
-    font-size: 10px;
-    flex-shrink: 0;
-  }
-  .tool-state.success { color: var(--vscode-testing-iconPassed); }
-  .tool-state.failed { color: var(--vscode-testing-iconFailed); }
-  .tool-preview {
-    max-height: 180px;
-    overflow: auto;
-    margin: 0;
-    padding: 8px;
-    background: var(--vscode-textCodeBlock-background);
-    color: var(--vscode-editor-foreground);
-    font: 11px/1.45 var(--vscode-editor-font-family, monospace);
-    white-space: pre;
-  }
-  .tool-actions {
-    display: flex;
-    gap: 6px;
-    padding: 7px 8px;
-    flex-wrap: wrap;
-  }
-  .tool-actions button { padding: 4px 7px; }
-  .terminal-command {
-    margin: 0;
-    padding: 8px;
-    background: var(--vscode-textCodeBlock-background);
-    color: var(--vscode-editor-foreground);
-    font: 11px/1.45 var(--vscode-editor-font-family, monospace);
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-  .terminal-output {
-    max-height: 220px;
-    overflow: auto;
-    margin: 0;
-    padding: 8px;
-    color: var(--vscode-editor-foreground);
-    font: 11px/1.5 var(--vscode-editor-font-family, monospace);
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-  .tool-footer {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    padding: 6px 8px;
-    color: var(--vscode-descriptionForeground);
-    border-top: 1px solid var(--vscode-panel-border);
-    font-size: 11px;
-  }
-  #composer {
-    padding: 8px;
-    border-top: 1px solid var(--vscode-panel-border);
-    background: var(--vscode-sideBar-background);
-  }
-  #input {
-    min-height: 76px;
-    max-height: 170px;
-    resize: none;
-    padding: 8px;
-    line-height: 1.4;
-  }
-  #composer-actions { display: flex; align-items: center; gap: 6px; margin-top: 7px; }
-  #send { flex: 1; padding: 6px 10px; background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
-  #status { color: var(--vscode-descriptionForeground); font-size: 11px; min-height: 14px; }
-  .welcome { color: var(--vscode-descriptionForeground); }
+  .proposal-header { font-weight: 600; margin-bottom: 8px; font-size: 12px; display: flex; align-items: center; gap: 6px; }
+
+  /* Utils */
+  .hidden { display: none !important; }
+  #debug-log { position: fixed; bottom: 0; left: 0; right: 0; font-size: 9px; color: #888; background: var(--bg); padding: 2px 16px; opacity: 0.5; pointer-events: none; }
+  
+  /* Typing Indicator */
+  .typing { display: flex; gap: 4px; padding: 4px 8px; }
+  .dot { width: 4px; height: 4px; background: currentColor; border-radius: 50%; opacity: 0.4; animation: blink 1.4s infinite; }
+  .dot:nth-child(2) { animation-delay: 0.2s; }
+  .dot:nth-child(3) { animation-delay: 0.4s; }
+  @keyframes blink { 0%, 100% { opacity: 0.4; } 50% { opacity: 1; } }
 </style>
 </head>
 <body>
-<div id="app">
-  <div id="topbar">
-    <div id="brand">
-      <strong>Agent Ra</strong>
-      <span id="model">${model}</span>
+  <div id="header">
+    <div class="title">
+      <span>AGENT RA v2.0</span>
     </div>
-    <div id="tools">
-      <button class="icon-btn" id="scan" title="Scan project">S</button>
-      <button class="icon-btn" id="clear" title="Clear chat and memory">C</button>
-      <button class="icon-btn" id="settings-toggle" title="Settings">...</button>
+    <div class="header-actions">
+      <button class="icon-btn" title="Generate README" onclick="cmd('generateReadme')">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M14 3.5l-3.5-3.5h-7c-.55 0-1 .45-1 1v14c0 .55.45 1 1 1h10c.55 0 1-.45 1-1v-11.5zM10.5 1.5L13 4h-2.5v-2.5zM13 14h-10v-13h6.5v4h4v9zM6 6h4v1h-4v-1zm0 2h4v1h-4v-1zm0 2h4v1h-4v-1z"/></svg>
+      </button>
+      <button class="icon-btn" title="Scan Project" onclick="cmd('scanProject')">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M14 7H9V2H7v5H2v2h5v5h2V9h5V7z"/></svg>
+      </button>
+      <button class="icon-btn" title="Clear History" onclick="cmd('clearMemory')">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M10 1H6L5 2H2v2h12V2h-3l-1-1zM3 5v9c0 1.1.9 2 2 2h6c1.1 0 2-.9 2-2V5H3zm2 9V7h1v7H5zm2 0V7h1v7H7zm2 0V7h1v7H9z"/></svg>
+      </button>
+      <button class="icon-btn" title="Settings" id="settings-toggle">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M9.1 1.1L8.8.8c-.4-.4-1-.4-1.4 0l-.3.3c-.4.4-.4 1 0 1.4l.1.1c.2.2.3.5.3.7 0 .3-.1.5-.3.7L5.1 6.1c-.2.2-.5.3-.7.3-.3 0-.5-.1-.7-.3l-.1-.1c-.4-.4-1-.4-1.4 0l-.3.3c-.4.4-.4 1 0 1.4l.3.3c.4.4 1 .4 1.4 0l.1-.1c.2-.2.5-.3.7-.3.3 0 .5.1.7.3l2.1 2.1c.2.2.3.5.3.7 0 .3-.1.5-.3.7l-.1.1c-.4.4-.4 1 0 1.4l.3.3c.4.4 1 .4 1.4 0l.3-.3c.4-.4.4-1 0-1.4l-.1-.1c-.2-.2-.3-.5-.3-.7 0-.3.1-.5.3-.7l2.1-2.1c.2-.2.5-.3.7-.3.3 0 .5.1.7.3l.1.1c.4.4 1 .4 1.4 0l.3-.3c.4-.4.4-1 0-1.4l-.3-.3c-.4-.4-1-.4-1.4 0l-.1.1c-.2.2-.5.3-.7.3-.3 0-.5-.1-.7-.3l-2.1-2.1c-.2-.2-.3-.5-.3-.7 0-.3.1-.5.3-.7l.1-.1c.4-.4.4-1 0-1.4z"/></svg>
+      </button>
     </div>
-  </div>
-
-  <div id="settings">
-    <div id="key-status">Checking API key...</div>
-    <label for="api-key">OpenRouter API key</label>
-    <input id="api-key" type="password" placeholder="Paste a new key, or leave blank to keep saved key" />
-    <label for="model-select">Model</label>
-    <select id="model-select">
-      <option value="${DEFAULT_MODEL}">${DEFAULT_MODEL}</option>
-      <option value="deepseek/deepseek-r1:free">deepseek/deepseek-r1:free</option>
-      <option value="deepseek/deepseek-v3-base:free">deepseek/deepseek-v3-base:free</option>
-    </select>
-    <div id="settings-row">
-      <button id="save-settings">Save</button>
-      <button id="open-settings">VS Code Settings</button>
-    </div>
-    <div id="settings-status"></div>
   </div>
 
   <div id="messages">
     <div class="msg assistant">
-      <div class="bubble welcome">Ask me to inspect, edit, review, or run checks in this workspace. Code changes open as a diff before they are applied.</div>
+      <div class="bubble">Hello! I am Agent Ra. How can I help you with your code today?</div>
     </div>
   </div>
 
-  <div id="composer">
-    <textarea id="input" placeholder="Ask Agent Ra to work on this codebase..."></textarea>
-    <div id="composer-actions">
-      <button id="send">Send</button>
-      <span id="status"></span>
+  <div id="settings-panel">
+    <h3 style="margin: 0 0 10px 0; font-size: 14px;">Settings</h3>
+    <div class="setting-item">
+      <label class="setting-label">OpenRouter API Key</label>
+      <input type="password" id="api-key-input" class="setting-input" placeholder="sk-or-v1-...">
+    </div>
+    <div class="setting-item">
+      <label class="setting-label">Model ID</label>
+      <input type="text" id="model-input" class="setting-input" placeholder="e.g. google/gemini-flash-1.5">
+    </div>
+    <div class="settings-actions">
+      <button class="btn-secondary" id="settings-cancel">Cancel</button>
+      <button class="btn-primary" id="settings-save">Save Settings</button>
+    </div>
+    <div style="font-size: 11px; opacity: 0.6; margin-top: 10px; line-height: 1.4;">
+      Get your key at <a href="https://openrouter.ai/keys" style="color: var(--accent);">openrouter.ai</a>. 
+      Common models: <code>openrouter/free</code>, <code>google/gemini-flash-1.5</code>, <code>anthropic/claude-3-sonnet</code>
     </div>
   </div>
-</div>
+
+  <div id="composer-container">
+    <div id="composer">
+      <textarea id="input" placeholder="Ask Agent Ra..."></textarea>
+      <div class="composer-footer">
+        <select class="model-select" id="current-model-display">
+          <option value="openrouter/free">openrouter/free (Auto)</option>
+          <option value="google/gemini-2.0-flash-exp:free">gemini-2.0-flash-exp:free</option>
+          <option value="google/gemini-2.0-pro-exp-02-05:free">gemini-2.0-pro-exp-02-05:free</option>
+          <option value="meta-llama/llama-3.3-70b-instruct:free">llama-3.3-70b-instruct:free</option>
+          <option value="qwen/qwen-2.5-72b-instruct:free">qwen-2.5-72b-instruct:free</option>
+          <option value="deepseek/deepseek-r1:free">deepseek-r1:free</option>
+          <option value="deepseek/deepseek-chat:free">deepseek-chat:free</option>
+          <option value="mistralai/mistral-nemo:free">mistral-nemo:free</option>
+          <option value="nvidia/llama-3.1-nemotron-70b-instruct:free">llama-3.1-nemotron-70b:free</option>
+        </select>
+        <button id="send">Send</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="debug-log">Log: Waiting...</div>
 
 <script>
   const vscode = acquireVsCodeApi();
+  const logEl = document.getElementById('debug-log');
   const input = document.getElementById('input');
-  const send = document.getElementById('send');
   const messages = document.getElementById('messages');
-  const statusEl = document.getElementById('status');
-  const settings = document.getElementById('settings');
-  let loading = false;
-  let currentBubble = null;
-  let currentActions = null;
-  let rawText = '';
-  let lastStatus = '';
+  const sendBtn = document.getElementById('send');
+  const modelDisplay = document.getElementById('current-model-display');
+  
+  const settingsPanel = document.getElementById('settings-panel');
+  const settingsToggle = document.getElementById('settings-toggle');
+  const settingsCancel = document.getElementById('settings-cancel');
+  const settingsSave = document.getElementById('settings-save');
+  const apiKeyInput = document.getElementById('api-key-input');
+  const modelInput = document.getElementById('model-input');
 
-  document.getElementById('scan').addEventListener('click', () => vscode.postMessage({ type: 'scanProject' }));
-  document.getElementById('clear').addEventListener('click', () => vscode.postMessage({ type: 'clearMemory' }));
-  document.getElementById('settings-toggle').addEventListener('click', () => {
-    settings.classList.toggle('visible');
-    vscode.postMessage({ type: 'requestSettings' });
+  modelDisplay.addEventListener('change', () => {
+    const newModel = modelDisplay.value;
+    vscode.postMessage({ type: 'updateSettings', model: newModel });
+    modelInput.value = newModel;
   });
-  document.getElementById('open-settings').addEventListener('click', () => vscode.postMessage({ type: 'openSettingsPage' }));
-  document.getElementById('save-settings').addEventListener('click', () => {
-    const apiKey = document.getElementById('api-key').value;
-    const model = document.getElementById('model-select').value;
-    setSettingsStatus('Saving...');
-    vscode.postMessage({ type: 'updateSettings', apiKey, model });
-  });
-  send.addEventListener('click', sendMessage);
-  input.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.shiftKey) {
-      event.preventDefault();
-      sendMessage();
+
+  let isWorking = false;
+
+  function setWorkingState(working) {
+    isWorking = working;
+    sendBtn.disabled = working;
+    input.disabled = working;
+    if (working) {
+      sendBtn.textContent = '...';
+      input.placeholder = 'Agent Ra is working...';
+    } else {
+      sendBtn.textContent = 'Send';
+      input.placeholder = 'Ask Agent Ra...';
+      input.focus();
     }
-  });
-  input.addEventListener('input', () => {
-    input.style.height = 'auto';
-    input.style.height = Math.min(input.scrollHeight, 170) + 'px';
-  });
+  }
 
-  function sendMessage() {
-    const text = input.value.trim();
-    if (loading || !text) return;
-    appendUser(text);
+  function log(t) { 
+    if(logEl) logEl.textContent = '[JS] ' + t; 
+    vscode.postMessage({type:'log', text:t}); 
+  }
+  
+  function cmd(c) { 
+    if (isWorking && c !== 'clearMemory') return;
+    if (c === 'generateReadme') {
+       setWorkingState(true);
+       const div = document.createElement('div');
+       div.className = 'msg user';
+       div.innerHTML = '<div class="bubble">Generating README...</div>';
+       messages.appendChild(div);
+       messages.scrollTop = messages.scrollHeight;
+    }
+    log('Cmd: ' + c); 
+    vscode.postMessage({type:c}); 
+  }
+
+  function appendAssistantBubble() {
+    const div = document.createElement('div');
+    div.className = 'msg assistant';
+    div.innerHTML = '<div class="reasoning-header hidden" onclick="toggleReasoning(this)"><span>Thinking Process</span><svg class="chevron" width="10" height="10" viewBox="0 0 16 16" fill="currentColor"><path d="M4.646 1.646a.5.5 0 0 1 .708 0l6 6a.5.5 0 0 1 0 .708l-6 6a.5.5 0 0 1-.708-.708L10.293 8 4.646 2.354a.5.5 0 0 1 0-.708z"/></svg></div><div class="reasoning-bubble"></div><div class="bubble-content"></div>';
+    messages.appendChild(div);
+    return div;
+  }
+
+  function toggleReasoning(header) {
+    const bubble = header.nextElementSibling;
+    const isHidden = bubble.style.display === 'none' || !bubble.classList.contains('active');
+    bubble.classList.toggle('active');
+    header.classList.toggle('expanded');
+  }
+
+  function sendMsg() {
+    if (isWorking) return;
+    const val = input.value.trim();
+    if (!val) return;
+    
+    log('Chat: ' + val.substring(0, 20) + '...');
+    
+    const div = document.createElement('div');
+    div.className = 'msg user';
+    div.innerHTML = '<div class="bubble"></div>';
+    div.querySelector('.bubble').textContent = val;
+    messages.appendChild(div);
+    messages.scrollTop = messages.scrollHeight;
+    
     input.value = '';
     input.style.height = 'auto';
-    setLoading(true);
-    vscode.postMessage({ type: 'chat', text });
+    setWorkingState(true);
+    vscode.postMessage({ type: 'chat', text: val });
   }
 
-  function appendUser(text) {
-    const msg = document.createElement('div');
-    msg.className = 'msg user';
-    const bubble = document.createElement('div');
-    bubble.className = 'bubble';
-    bubble.textContent = text;
-    msg.appendChild(bubble);
-    messages.appendChild(msg);
-    scrollBottom();
-  }
+  // Event Listeners
+  sendBtn.onclick = sendMsg;
+  input.onkeydown = (e) => { 
+    if(e.keyCode === 13 && !e.shiftKey) { 
+      e.preventDefault(); 
+      sendMsg(); 
+    } 
+  };
+  
+  // Auto-resize textarea
+  input.oninput = () => {
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight, 200) + 'px';
+  };
 
-  function startAssistant() {
-    rawText = '';
-    lastStatus = '';
-    const msg = document.createElement('div');
-    msg.className = 'msg assistant';
-    currentBubble = document.createElement('div');
-    currentBubble.className = 'bubble pending';
-    currentBubble.textContent = 'Thinking...';
-    currentActions = document.createElement('div');
-    currentActions.className = 'actions';
-    msg.appendChild(currentBubble);
-    msg.appendChild(currentActions);
-    messages.appendChild(msg);
-    scrollBottom();
-  }
-
-  function appendChunk(text) {
-    if (!currentBubble) startAssistant();
-    currentBubble.classList.remove('pending');
-    rawText += text;
-    const display = stripToolText(rawText);
-    currentBubble.innerHTML = renderMarkdown(display);
-    scrollBottom();
-  }
-
-  function stripToolText(text) {
-    return text
-      .replace(/<WRITE_FILE\\b[^>]*>[\\s\\S]*?<\\/WRITE_FILE>/g, '')
-      .replace(/<WRITE_FILE\\b[\\s\\S]*$/g, '')
-      .replace(/<RUN_COMMAND>[\\s\\S]*?<\\/RUN_COMMAND>/g, '')
-      .replace(/<RUN_COMMAND>[\\s\\S]*$/g, '')
-      .replace(/<REMEMBER>[\\s\\S]*?<\\/REMEMBER>/g, '')
-      .replace(/<REMEMBER>[\\s\\S]*$/g, '')
-      .replace(/<READ_FILE\\b[^>]*(?:>|$)/g, '')
-      .replace(/<SCAN_FILES\\b[^>]*(?:>|$)/g, '')
-      .replace(/<\\/WRITE_FILE>|<\\/RUN_COMMAND>|<\\/REMEMBER>/g, '')
-      .trim();
-  }
-
-  function addAction(action, msg) {
-    if (!currentActions) startAssistant();
-    if (action === 'propose') {
-      addProposalCard(msg);
-      return;
-    }
-    if (action === 'terminal') {
-      addTerminalCard(msg);
-      return;
-    }
-    if (action === 'terminalOutput') {
-      appendTerminalOutput(msg.commandId, msg.text || '');
-      return;
-    }
-    if (action === 'run' && msg.commandId) {
-      finishTerminalCard(msg);
-      return;
-    }
-    if (action === 'write' && msg.proposalId) {
-      updateProposalCard(msg.proposalId, msg.success);
-      return;
-    }
-    if (action === 'status' && msg.text === lastStatus) return;
-    if (action === 'status') lastStatus = msg.text || '';
-
-    const chip = document.createElement('div');
-    const path = msg.path || '';
-    chip.className = 'chip' + (action === 'status' ? ' status' : '') + (path && action !== 'propose' ? ' clickable' : '');
-    chip.textContent = labelFor(action, msg);
-    if (path && action !== 'propose') {
-      chip.title = 'Open ' + path;
-      chip.addEventListener('click', () => vscode.postMessage({ type: 'openFile', text: path }));
-    }
-    currentActions.appendChild(chip);
-    scrollBottom();
-  }
-
-  function addProposalCard(msg) {
-    const card = document.createElement('div');
-    card.className = 'tool-card';
-    card.dataset.proposalId = msg.proposalId || '';
-    card.innerHTML =
-      '<div class="tool-card-header">' +
-        '<div class="tool-title">File preview: ' + esc(msg.path || 'file') + '</div>' +
-        '<div class="tool-state">waiting</div>' +
-      '</div>' +
-      '<pre class="tool-preview">' + esc(msg.text || '') + '</pre>' +
-      '<div class="tool-actions">' +
-        '<button data-action="preview">Preview diff</button>' +
-        '<button class="primary-btn" data-action="accept">Accept</button>' +
-        '<button class="danger-btn" data-action="reject">Reject</button>' +
-      '</div>';
-    card.addEventListener('click', (event) => {
-      const target = event.target;
-      if (!(target instanceof HTMLButtonElement)) return;
-      const proposalId = card.dataset.proposalId;
-      if (target.dataset.action === 'preview') {
-        vscode.postMessage({ type: 'openProposal', proposalId });
-      } else if (target.dataset.action === 'accept') {
-        setProposalState(card, 'applying');
-        vscode.postMessage({ type: 'acceptProposal', proposalId });
-      } else if (target.dataset.action === 'reject') {
-        setProposalState(card, 'rejected');
-        vscode.postMessage({ type: 'rejectProposal', proposalId });
-      }
-    });
-    currentActions.appendChild(card);
-    scrollBottom();
-  }
-
-  function addTerminalCard(msg) {
-    const card = document.createElement('div');
-    card.className = 'tool-card shell';
-    card.dataset.commandId = msg.commandId || '';
-    card.innerHTML =
-      '<div class="tool-card-header">' +
-        '<div class="tool-title">Shell</div>' +
-        '<div class="tool-state">approval</div>' +
-      '</div>' +
-      '<pre class="terminal-output" data-output></pre>' +
-      '<div class="tool-actions">' +
-        '<button data-action="terminal">Open terminal</button>' +
-      '</div>' +
-      '<div class="tool-footer"><span data-duration></span><span data-result></span></div>';
-    card.addEventListener('click', (event) => {
-      const target = event.target;
-      if (target instanceof HTMLButtonElement && target.dataset.action === 'terminal') {
-        vscode.postMessage({ type: 'openTerminal' });
-      }
-    });
-    currentActions.appendChild(card);
-    appendTerminalOutput(msg.commandId, '$ ' + (msg.text || '') + '\\n\\n');
-    scrollBottom();
-  }
-
-  function appendTerminalOutput(commandId, text) {
-    const card = document.querySelector('[data-command-id="' + cssEscape(commandId) + '"]');
-    if (!card) return;
-    const output = card.querySelector('[data-output]');
-    if (!output) return;
-    output.textContent += text;
-    output.scrollTop = output.scrollHeight;
-    const state = card.querySelector('.tool-state');
-    if (state) state.textContent = 'running';
-    scrollBottom();
-  }
-
-  function finishTerminalCard(msg) {
-    const card = document.querySelector('[data-command-id="' + cssEscape(msg.commandId) + '"]');
-    if (!card) return;
-    const state = card.querySelector('.tool-state');
-    if (state) {
-      state.textContent = msg.success ? 'success' : 'failed';
-      state.classList.toggle('success', Boolean(msg.success));
-      state.classList.toggle('failed', !msg.success);
-    }
-    const duration = card.querySelector('[data-duration]');
-    if (duration) duration.textContent = 'Ran command for ' + formatDuration(msg.durationMs);
-    const result = card.querySelector('[data-result]');
-    if (result) result.textContent = msg.success ? '✓ Success' : '× Failed';
-  }
-
-  function formatDuration(durationMs) {
-    const ms = Number(durationMs || 0);
-    if (ms < 1000) return Math.max(ms, 0) + 'ms';
-    return Math.round(ms / 1000) + 's';
-  }
-
-  function updateProposalCard(proposalId, accepted) {
-    const card = document.querySelector('[data-proposal-id="' + cssEscape(proposalId) + '"]');
-    if (!card) return;
-    setProposalState(card, accepted ? 'applied' : 'rejected');
-  }
-
-  function setProposalState(card, state) {
-    const stateEl = card.querySelector('.tool-state');
-    if (stateEl) stateEl.textContent = state;
-    const buttons = card.querySelectorAll('button');
-    if (state === 'applied' || state === 'rejected') {
-      buttons.forEach((button) => { button.disabled = true; });
-    }
-  }
-
-  function cssEscape(value) {
-    return String(value || '').replace(/["\\\\]/g, '\\\\$&');
-  }
-
-  function labelFor(action, msg) {
-    if (action === 'read') return 'Read ' + msg.path;
-    if (action === 'propose') return 'Reviewing diff ' + msg.path;
-    if (action === 'write') return (msg.success ? 'Applied ' : 'Rejected ') + msg.path;
-    if (action === 'run') return (msg.success ? 'Ran ' : 'Skipped ') + msg.text;
-    if (action === 'remember') return 'Remembered ' + (msg.text || '').slice(0, 70);
-    if (action === 'scan') return msg.text || 'Scanned project';
-    if (action === 'status') return msg.text || 'Working';
-    return action;
-  }
-
-  function renderMarkdown(text) {
-    let safe = esc(text);
-    safe = safe.replace(/\`\`\`(\\w*)\\n?([\\s\\S]*?)\`\`\`/g, (_, _lang, code) => '<pre><code>' + code.trim() + '</code></pre>');
-    safe = safe.replace(/\`([^\`]+)\`/g, '<code>$1</code>');
-    safe = safe.replace(/\\*\\*(.+?)\\*\\*/g, '<strong>$1</strong>');
-    return safe.replace(/\\n/g, '<br>');
-  }
-
-  function esc(text) {
-    return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  }
-
-  function setLoading(value) {
-    loading = value;
-    input.disabled = value;
-    send.disabled = value;
-  }
-
-  function setStatus(text) { statusEl.textContent = text; }
-  function setSettingsStatus(text) { document.getElementById('settings-status').textContent = text; }
-  function scrollBottom() { messages.scrollTop = messages.scrollHeight; }
-
-  window.addEventListener('message', (event) => {
-    const msg = event.data;
-    if (msg.type === 'thinking') {
-      startAssistant();
-      setStatus('working...');
-    } else if (msg.type === 'chunk') {
-      appendChunk(msg.text || '');
-    } else if (msg.type === 'status') {
-      setStatus(msg.text || '');
-      addAction('status', msg);
-    } else if (msg.type === 'action') {
-      addAction(msg.action, msg);
-    } else if (msg.type === 'error') {
-      if (!currentBubble) startAssistant();
-      currentBubble.innerHTML = '<span style="color: var(--vscode-errorForeground)">' + esc(msg.text || 'Unknown error') + '</span>';
-      setLoading(false);
-      setStatus('');
-      currentBubble = null;
-      currentActions = null;
-    } else if (msg.type === 'done') {
-      setLoading(false);
-      setStatus('');
-      currentBubble = null;
-      currentActions = null;
-      input.focus();
-    } else if (msg.type === 'cleared') {
-      messages.innerHTML = '<div class="msg assistant"><div class="bubble welcome">Memory and chat cleared.</div></div>';
-      setStatus('');
-    } else if (msg.type === 'scanning') {
-      setStatus('scanning...');
-    } else if (msg.type === 'scanned') {
-      setStatus('scanned ' + msg.count + ' files');
-      setTimeout(() => setStatus(''), 2500);
-    } else if (msg.type === 'settings') {
-      document.getElementById('key-status').textContent = msg.hasApiKey ? 'OpenRouter key is saved.' : 'OpenRouter key is not set.';
-      document.getElementById('model-select').value = msg.model;
-      setSettingsStatus('');
-    } else if (msg.type === 'settingsSaved') {
-      document.getElementById('api-key').value = '';
-      setSettingsStatus('Saved.');
+  settingsToggle.onclick = () => {
+    settingsPanel.style.display = settingsPanel.style.display === 'flex' ? 'none' : 'flex';
+    if (settingsPanel.style.display === 'flex') {
       vscode.postMessage({ type: 'requestSettings' });
-    } else if (msg.type === 'modelUpdate') {
-      document.getElementById('model').textContent = msg.model;
-      document.getElementById('model-select').value = msg.model;
+    }
+  };
+
+  settingsCancel.onclick = () => {
+    settingsPanel.style.display = 'none';
+  };
+
+  settingsSave.onclick = () => {
+    const apiKey = apiKeyInput.value.trim();
+    const model = modelInput.value.trim();
+    vscode.postMessage({ type: 'updateSettings', apiKey, model });
+    settingsPanel.style.display = 'none';
+  };
+
+  function getOrAppendAssistant() {
+    let last = messages.lastElementChild;
+    if (!last || !last.classList.contains('assistant') || last.classList.contains('thinking-msg') || last.classList.contains('status-msg')) {
+      last = appendAssistantBubble();
+    }
+    return last;
+  }
+
+  window.addEventListener('message', (e) => {
+    const m = e.data;
+    switch (m.type) {
+      case 'chunk': {
+        const last = getOrAppendAssistant();
+        let content = last.querySelector('.bubble-content');
+        // If the last element is not a text bubble, create one
+        if (!content.lastElementChild || !content.lastElementChild.classList.contains('bubble')) {
+          const b = document.createElement('div');
+          b.className = 'bubble';
+          content.appendChild(b);
+        }
+        content.lastElementChild.textContent += m.text;
+        messages.scrollTop = messages.scrollHeight;
+        break;
+      }
+      case 'reasoning': {
+        const last = getOrAppendAssistant();
+        const header = last.querySelector('.reasoning-header');
+        const bubble = last.querySelector('.reasoning-bubble');
+        header.classList.remove('hidden');
+        bubble.classList.add('active');
+        bubble.textContent += m.text;
+        messages.scrollTop = messages.scrollHeight;
+        break;
+      }
+      case 'thinking': {
+        setWorkingState(true);
+        const div = document.createElement('div');
+        div.className = 'msg assistant thinking-msg';
+        div.innerHTML = '<div class="bubble typing"><div class="dot"></div><div class="dot"></div><div class="dot"></div></div>';
+        messages.appendChild(div);
+        messages.scrollTop = messages.scrollHeight;
+        break;
+      }
+      case 'scanning': {
+        setWorkingState(true);
+        const div = document.createElement('div');
+        div.className = 'msg assistant thinking-msg';
+        div.innerHTML = '<div class="bubble typing"><div class="dot"></div><div class="dot"></div><div class="dot"></div></div>';
+        messages.appendChild(div);
+        messages.scrollTop = messages.scrollHeight;
+        break;
+      }
+      case 'scanned': {
+        setWorkingState(false);
+        const thinking = messages.querySelector('.thinking-msg');
+        if (thinking) thinking.remove();
+        break;
+      }
+      case 'status': {
+        const div = document.createElement('div');
+        div.className = 'msg assistant status-msg';
+        div.style.fontSize = '11px';
+        div.style.opacity = '0.6';
+        div.style.fontStyle = 'italic';
+        div.style.margin = '4px 0';
+        div.textContent = m.text;
+        messages.appendChild(div);
+        messages.scrollTop = messages.scrollHeight;
+        break;
+      }
+      case 'action': {
+        const last = getOrAppendAssistant();
+        const content = last.querySelector('.bubble-content');
+        
+        if (m.action === 'file_proposed') {
+          const card = document.createElement('div');
+          card.className = 'proposal-card';
+          card.innerHTML = \`
+            <div class="proposal-header">
+              <span>📝 File Update Proposed</span>
+            </div>
+            <div style="font-size: 11px; font-family: var(--vscode-editor-font-family); opacity: 0.8; margin-bottom: 10px;">\${m.path}</div>
+            <div class="action-footer">
+              <button class="btn-primary" style="padding: 4px 10px;" onclick="vscode.postMessage({type:'openProposal', proposalId:'\${m.proposalId}'})">View Diff</button>
+              <button class="btn-primary" style="padding: 4px 10px; background: #48c774;" onclick="vscode.postMessage({type:'acceptProposal', proposalId:'\${m.proposalId}'})">Accept</button>
+              <button class="btn-secondary" style="padding: 4px 10px;" onclick="vscode.postMessage({type:'rejectProposal', proposalId:'\${m.proposalId}'})">Reject</button>
+            </div>
+          \`;
+          content.appendChild(card);
+        } else {
+          const log = document.createElement('div');
+          log.className = 'activity-log ' + (m.success ? 'success' : 'failure');
+          
+          let iconSvg = '';
+          if (m.action === 'command_run') {
+             iconSvg = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M2.5 1h11c.8 0 1.5.7 1.5 1.5v11c0 .8-.7 1.5-1.5 1.5h-11C1.7 15 1 14.3 1 13.5v-11C1 1.7 1.7 1 2.5 1zm0 1C2.2 2 2 2.2 2 2.5v11c0 .3.2.5.5.5h11c.3 0 .5-.2.5-.5v-11c0-.3-.2-.5-.5-.5h-11z"/><path d="M4.1 4.1l4 4-4 4 .7.7 4.7-4.7-4.7-4.7-.7.7zM9 11h4v1H9v-1z"/></svg>';
+          } else if (m.action === 'file_read') {
+             iconSvg = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M13.8 4.7L10.3 1.2C10.1 1.1 9.9 1 9.7 1H3.5C2.7 1 2 1.7 2 2.5v11C2 14.3 2.7 15 3.5 15h9c.8 0 1.5-.7 1.5-1.5V5.3c0-.2-.1-.4-.2-.6zM10 2.4l2.6 2.6H10V2.4zM13 13.5c0 .3-.2.5-.5.5h-9c-.3 0-.5-.2-.5-.5v-11c0-.3.2-.5.5-.5H9v4h4v7.5z"/></svg>';
+          } else {
+             iconSvg = m.success ? '✓' : '✗';
+          }
+
+          let displayAction = m.action.replace('_', ' ').toUpperCase();
+
+          log.innerHTML = \`
+            <span class="activity-icon" style="display:flex;">\${iconSvg}</span>
+            <span class="activity-text" style="font-weight:600; margin-right: 4px;">\${displayAction}:</span>
+            <span class="activity-text" style="word-break: break-all;">\${m.path || m.text || ''}</span>
+          \`;
+          content.appendChild(log);
+        }
+        
+        messages.scrollTop = messages.scrollHeight;
+        break;
+      }
+      case 'done': {
+        setWorkingState(false);
+        const thinking = messages.querySelector('.thinking-msg');
+        if (thinking) thinking.remove();
+        
+        const statusMsgs = messages.querySelectorAll('.status-msg');
+        statusMsgs.forEach(s => s.remove());
+
+        const last = messages.lastElementChild;
+        if (last && last.classList.contains('assistant')) {
+          const bubble = last.querySelector('.reasoning-bubble');
+          const header = last.querySelector('.reasoning-header');
+          if (bubble && bubble.textContent.length > 0) {
+             bubble.classList.remove('active');
+             if(header) header.classList.remove('expanded');
+          }
+        }
+        break;
+      }
+      case 'settings': {
+        if (m.hasApiKey) apiKeyInput.placeholder = '••••••••••••••••';
+        if (m.model) {
+          modelInput.value = m.model;
+          let optionExists = false;
+          for (let i=0; i<modelDisplay.options.length; i++) {
+            if (modelDisplay.options[i].value === m.model) {
+              optionExists = true; break;
+            }
+          }
+          if (!optionExists) {
+            const opt = document.createElement('option');
+            opt.value = m.model;
+            opt.textContent = m.model + ' (Custom)';
+            modelDisplay.appendChild(opt);
+          }
+          modelDisplay.value = m.model;
+        }
+        break;
+      }
+      case 'settingsSaved': {
+        log('Settings saved successfully');
+        break;
+      }
+      case 'cleared': {
+        messages.innerHTML = '<div class="msg assistant"><div class="bubble">Memory cleared. How can I help?</div></div>';
+        break;
+      }
+      case 'error': {
+        setWorkingState(false);
+        const thinking = messages.querySelector('.thinking-msg');
+        if (thinking) thinking.remove();
+        const div = document.createElement('div');
+        div.className = 'msg assistant';
+        div.innerHTML = '<div class="bubble" style="color: var(--vscode-errorForeground); border-color: var(--vscode-errorForeground);">Error: ' + m.text + '</div>';
+        messages.appendChild(div);
+        break;
+      }
     }
   });
 
@@ -853,4 +801,5 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider {
 </body>
 </html>`;
   }
+
 }

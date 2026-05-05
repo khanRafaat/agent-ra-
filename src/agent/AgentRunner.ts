@@ -6,6 +6,7 @@ import { TerminalManager } from "./TerminalManager";
 export interface AgentEvent {
   type:
     | "chunk"
+    | "reasoning"
     | "file_read"
     | "file_write"
     | "command_run"
@@ -65,8 +66,8 @@ export class AgentRunner {
 
     try {
       onEvent({ type: "status", text: "Sending request to OpenRouter" });
-      fullResponse = await callOpenRouter(messages, (text) => {
-        onEvent({ type: "chunk", text });
+      fullResponse = await callOpenRouter(messages, (text, isReasoning) => {
+        onEvent({ type: isReasoning ? "reasoning" : "chunk", text });
       });
     } catch (e: unknown) {
       const message = e instanceof Error ? e.message : String(e);
@@ -88,11 +89,17 @@ export class AgentRunner {
       }
     }
 
-    // Execute any tool actions found in the response
-    onEvent({ type: "status", text: "Checking response for tool actions" });
-    await this.executeActions(fullResponse, onEvent, 0, new Set<string>());
+     // Execute any tool actions found in the response
+     onEvent({ type: "status", text: "Checking response for tool actions" });
+     try {
+       await this.executeActions(fullResponse, onEvent, 0, new Set<string>());
+     } catch (e: unknown) {
+       const message = e instanceof Error ? e.message : String(e);
+       onEvent({ type: "error", text: message });
+       return;
+     }
 
-    onEvent({ type: "done" });
+     onEvent({ type: "done" });
   }
 
   private async executeActions(
@@ -107,6 +114,7 @@ export class AgentRunner {
     }
 
     // ── SCAN_FILES ───────────────────────────────────────────
+    let didScan = false;
     if (/<SCAN_FILES\s*\/>/.test(response)) {
       if (seenReads.has("__SCAN_FILES__")) {
         onEvent({ type: "status", text: "Already scanned workspace files" });
@@ -124,6 +132,7 @@ export class AgentRunner {
           role: "system",
           content: `[File scan result]\n${files.join("\n")}`,
         });
+        didScan = true;
       }
     }
 
@@ -155,15 +164,17 @@ export class AgentRunner {
       }
     }
 
-    // If files were read, send their content back to the model for a follow-up
-    if (readFollowUps.length > 0) {
-      this.history.push({
-        role: "system",
-        content: readFollowUps.join("\n\n"),
-      });
+    // If files were read or scanned, ask the model for a follow-up
+    if (readFollowUps.length > 0 || didScan) {
+      if (readFollowUps.length > 0) {
+        this.history.push({
+          role: "system",
+          content: readFollowUps.join("\n\n"),
+        });
+      }
 
       // Ask the model to continue with the file contents.
-      onEvent({ type: "status", text: "Continuing with file content" });
+      onEvent({ type: "status", text: "Continuing with project context" });
       onEvent({ type: "chunk", text: "\n\n" });
 
       let followUp = "";
@@ -178,11 +189,11 @@ export class AgentRunner {
             {
               role: "user",
               content:
-                "Use the file content to finish the user's original request. If the request is an edit/update/fix, emit WRITE_FILE now with the complete replacement file. Do not ask whether to proceed.",
+                "I have provided the file information above. Please continue based on my original request. If an edit is needed, provide the <WRITE_FILE> block now.",
             },
           ],
-          (text) => {
-            onEvent({ type: "chunk", text });
+          (text, isReasoning) => {
+            onEvent({ type: isReasoning ? "reasoning" : "chunk", text });
           }
         );
         this.history.push({ role: "assistant", content: followUp });
@@ -375,10 +386,23 @@ export class AgentRunner {
             "Proceed now. Do not ask for confirmation. If files must be changed, emit WRITE_FILE with the complete replacement file. The extension will show a review diff before applying.",
         },
       ],
-      (text) => {
-        onEvent({ type: "chunk", text });
+      (text, isReasoning) => {
+        onEvent({ type: isReasoning ? "reasoning" : "chunk", text });
       }
     );
+  }
+
+  async generateReadme(onEvent: (event: AgentEvent) => void): Promise<void> {
+    const prompt = `Please generate a comprehensive README.md for this project. 
+First, use <SCAN_FILES/> to understand the structure. Then, read key configuration or entry files to understand the project concept.
+Based on the concept, write a professional README.md file using <WRITE_FILE path="README.md">. 
+
+CRITICAL REQUIREMENTS:
+- Stick strictly to a standard professional template: Project Title, Description, Features, Installation, Usage, and License. Do not change this template.
+- Use a small amount of emojis appropriately based on the topic.
+- Do not ask for permission, just output the file proposal.`;
+    
+    await this.chat(prompt, onEvent);
   }
 
   clearHistory(): void {

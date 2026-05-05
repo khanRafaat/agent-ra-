@@ -76,7 +76,7 @@ export class TerminalManager {
         onOutput?.(chunk.toString("utf-8"));
       });
 
-      child.on("error", (error) => {
+      child.on("error", (error: Error) => {
         resolve({
           ran: false,
           message: error.message,

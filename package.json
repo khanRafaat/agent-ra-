@@ -1,17 +1,22 @@
 {
   "name": "agent-ra",
   "displayName": "Agent Ra",
+  "publisher": "khanrafaat",
   "description": "Agentic AI coder powered by OpenRouter",
+  "author": {
+    "name": "Khan Rafaat Abtahe",
+    "email": "rafaatabtahe@gmail.com",
+    "url": "https://www.linkedin.com/in/khan-rafaat-abtahe"
+  },
   "version": "0.1.0",
   "engines": {
-    "vscode": "^1.118.0"
+    "vscode": "^1.107.0"
   },
   "categories": [
     "Other"
   ],
   "activationEvents": [
     "onStartupFinished",
-    "onCommand:agentRa.openPanel",
     "onCommand:agentRa.clearMemory",
     "onCommand:agentRa.scanProject",
     "onView:agentRaSidebarView"
@@ -39,11 +44,6 @@
       ]
     },
     "commands": [
-      {
-        "command": "agentRa.openPanel",
-        "title": "Agent Ra: Open Chat",
-        "icon": "$(hubot)"
-      },
       {
         "command": "agentRa.clearMemory",
         "title": "Agent Ra: Clear Project Memory"
@@ -89,26 +89,14 @@
       }
     },
     "menus": {
-      "editor/title": [
-        {
-          "command": "agentRa.openPanel",
-          "group": "navigation@99"
-        }
-      ],
       "editor/context": [
         {
-          "command": "agentRa.openPanel",
+          "command": "agentRa.clearMemory",
           "group": "agentRa"
         }
       ]
     },
-    "keybindings": [
-      {
-        "command": "agentRa.openPanel",
-        "key": "ctrl+shift+a",
-        "mac": "cmd+shift+a"
-      }
-    ]
+    "keybindings": []
   },
   "scripts": {
     "vscode:prepublish": "npm run package",
@@ -125,7 +113,7 @@
     "test": "vscode-test"
   },
   "devDependencies": {
-    "@types/vscode": "^1.118.0",
+    "@types/vscode": "^1.107.0",
     "@types/mocha": "^10.0.10",
     "@types/node": "22.x",
     "typescript-eslint": "^8.56.1",
