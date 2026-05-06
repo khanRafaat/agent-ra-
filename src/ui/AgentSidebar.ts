@@ -102,6 +102,11 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
           }
           break;
         }
+        case "openExternal":
+          if (msg.text) {
+            vscode.env.openExternal(vscode.Uri.parse(msg.text));
+          }
+          break;
       }
     }, undefined, this.disposables);
   }
@@ -1086,6 +1091,46 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
         if (m.hasApiKey) {
           apiKeyInput.value = '';
           apiKeyInput.placeholder = m.maskedKey || '••••••••';
+          // Remove onboarding card if it exists
+          const onboard = document.getElementById('onboarding-card');
+          if (onboard) onboard.remove();
+        } else {
+          // Show onboarding instructions if no API key
+          if (!document.getElementById('onboarding-card')) {
+            const card = document.createElement('div');
+            card.id = 'onboarding-card';
+            card.className = 'msg assistant';
+            card.innerHTML = '<div class="bubble" style="line-height:1.7;">'
+              + '<div style="font-size:14px;font-weight:700;margin-bottom:8px;">&#128273; API Key Required</div>'
+              + '<div style="font-size:12px;opacity:0.85;margin-bottom:12px;">Agent Ra uses <strong>OpenRouter</strong> to access AI models (free tier available).</div>'
+              + '<div style="font-size:12px;margin-bottom:4px;"><strong>Setup in 3 steps:</strong></div>'
+              + '<div style="font-size:12px;padding-left:8px;">'
+              + '1. Go to openrouter.ai/keys<br>'
+              + '2. Sign up (free) and create an API key<br>'
+              + '3. Click the button below to paste your key'
+              + '</div>'
+              + '<div style="margin-top:12px;display:flex;gap:8px;">'
+              + '<button id="onboard-settings-btn" class="btn-primary" style="font-size:12px;padding:6px 14px;">&#9881;&#65039; Open Settings</button>'
+              + '<button id="onboard-getkey-btn" class="btn-secondary" style="font-size:12px;padding:6px 14px;">&#127760; Get Free Key</button>'
+              + '</div>'
+              + '</div>';
+            messages.appendChild(card);
+            messages.scrollTop = messages.scrollHeight;
+            // Attach event listeners programmatically (avoids inline quote escaping issues)
+            var settingsBtn = document.getElementById('onboard-settings-btn');
+            if (settingsBtn) {
+              settingsBtn.addEventListener('click', function() {
+                settingsPanel.style.display = 'flex';
+                vscode.postMessage({ type: 'requestSettings' });
+              });
+            }
+            var getkeyBtn = document.getElementById('onboard-getkey-btn');
+            if (getkeyBtn) {
+              getkeyBtn.addEventListener('click', function() {
+                vscode.postMessage({ type: 'openExternal', text: 'https://openrouter.ai/keys' });
+              });
+            }
+          }
         }
         if (m.model) {
           modelInput.value = m.model;
