@@ -2,12 +2,9 @@ import * as vscode from "vscode";
 import { AgentSidebarProvider } from "./ui/AgentSidebar";
 
 export function activate(context: vscode.ExtensionContext) {
-  const logChannel = vscode.window.createOutputChannel("Agent Ra");
-  logChannel.appendLine("Agent Ra is now active");
-  vscode.window.showInformationMessage("Agent Ra is now active");
 
   // Register the sidebar view provider for the left-side activity bar
-  const sidebarProvider = new AgentSidebarProvider(context.extensionUri, logChannel);
+  const sidebarProvider = new AgentSidebarProvider(context.extensionUri);
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
       AgentSidebarProvider.viewType,

@@ -2,7 +2,7 @@
   "name": "agent-ra",
   "displayName": "Agent Ra",
   "publisher": "khanrafaat",
-  "description": "Agentic AI coder powered by OpenRouter",
+  "description": "Agentic AI coder",
   "author": {
     "name": "Khan Rafaat Abtahe",
     "email": "rafaatabtahe@gmail.com",
@@ -59,13 +59,13 @@
         "agentRa.apiKey": {
           "type": "string",
           "default": "",
-          "markdownDescription": "Your **OpenRouter API Key** — get one at [openrouter.ai/keys](https://openrouter.ai/keys)",
+          "markdownDescription": "Your **API Key**",
           "scope": "application"
         },
         "agentRa.model": {
           "type": "string",
           "default": "openrouter/free",
-          "markdownDescription": "OpenRouter model ID. For free access use `openrouter/free`, which routes to currently available free models.",
+          "markdownDescription": "Model ID. For free access use `openrouter/free`.",
           "scope": "application"
         },
         "agentRa.allowTerminal": {
@@ -76,7 +76,7 @@
         },
         "agentRa.maxTokens": {
           "type": "number",
-          "default": 4096,
+          "default": 16384,
           "description": "Maximum tokens per AI response",
           "scope": "application"
         },

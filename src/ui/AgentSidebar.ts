@@ -20,8 +20,7 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
   private readonly disposables: vscode.Disposable[] = [];
 
   constructor(
-    private readonly extensionUri: vscode.Uri,
-    private readonly logChannel?: vscode.OutputChannel
+    private readonly extensionUri: vscode.Uri
   ) {
     AgentSidebarProvider.currentProvider = this;
   }
@@ -33,7 +32,6 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
 
   public resolveWebviewView(webviewView: vscode.WebviewView): void {
     this.view = webviewView;
-    this.logChannel?.appendLine("[Host] Webview resolved");
 
     webviewView.webview.options = {
       enableScripts: true,
@@ -43,13 +41,9 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
     webviewView.webview.html = this.buildHtml();
 
     webviewView.webview.onDidReceiveMessage(async (msg: AgentSidebarMessage) => {
-      this.logChannel?.appendLine(`[Host] Received: ${msg.type}`);
       switch (msg.type) {
         case "ready":
           this.postSettings();
-          break;
-        case "log":
-          this.logChannel?.appendLine(`[Webview ${msg.level || "INFO"}] ${msg.text}`);
           break;
         case "chat":
           await this.handleChat(msg.text || "");
@@ -92,6 +86,22 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
             this.handleAgentEvent(event);
           });
           break;
+        case "mentionFile": {
+          const uris = await vscode.window.showOpenDialog({
+            canSelectMany: false,
+            openLabel: "Mention File",
+            defaultUri: vscode.workspace.workspaceFolders?.[0]?.uri,
+          });
+          if (uris && uris.length > 0) {
+            const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || "";
+            let rel = uris[0].fsPath;
+            if (root && rel.startsWith(root)) {
+              rel = rel.substring(root.length + 1).replace(/\\/g, "/");
+            }
+            this.postMessage({ type: "fileMentioned", path: rel });
+          }
+          break;
+        }
       }
     }, undefined, this.disposables);
   }
@@ -132,6 +142,15 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
       case "done":
         this.postMessage({ type: "done" });
         break;
+      case "command_request":
+        this.postMessage({ type: "command_request", text: event.text, commandId: event.commandId });
+        break;
+      case "command_output":
+        this.postMessage({ type: "command_output", text: event.text, commandId: event.commandId });
+        break;
+      case "command_run":
+        this.postMessage({ type: "command_run", text: event.text, commandId: event.commandId, success: event.success });
+        break;
       default:
         this.postMessage({
           type: "action",
@@ -146,9 +165,11 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
 
   private postSettings(): void {
     const config = vscode.workspace.getConfiguration("agentRa");
+    const apiKey = config.get<string>("apiKey", "");
     this.postMessage({
       type: "settings",
-      hasApiKey: !!config.get<string>("apiKey", ""),
+      hasApiKey: !!apiKey,
+      maskedKey: apiKey ? "••••••••" + apiKey.slice(-4) : "",
       model: getModelName(),
     });
   }
@@ -185,12 +206,16 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
 <style>
   :root {
     --accent: #007acc;
+    --accent-glow: rgba(0,122,204,0.15);
     --bg: var(--vscode-sideBar-background);
     --fg: var(--vscode-foreground);
     --input-bg: var(--vscode-input-background);
     --input-fg: var(--vscode-input-foreground);
     --border: var(--vscode-widget-border);
+    --success: #48c774;
+    --danger: #ff3860;
   }
+  * { box-sizing: border-box; }
   body { 
     font-family: var(--vscode-font-family); 
     color: var(--fg); 
@@ -205,22 +230,22 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
   
   /* Header */
   #header {
-    padding: 12px 16px;
+    padding: 10px 14px;
     background: var(--vscode-sideBarSectionHeader-background);
     border-bottom: 1px solid var(--border);
     display: flex;
     justify-content: space-between;
     align-items: center;
     z-index: 10;
+    backdrop-filter: blur(8px);
   }
-  .title { font-weight: 600; font-size: 12px; letter-spacing: 0.5px; display: flex; align-items: center; gap: 6px; }
-  .title-icon { width: 14px; height: 14px; opacity: 0.9; }
-  .header-actions { display: flex; gap: 8px; }
+  .title { font-weight: 700; font-size: 11px; letter-spacing: 1px; text-transform: uppercase; display: flex; align-items: center; gap: 6px; opacity: 0.85; }
+  .header-actions { display: flex; gap: 4px; }
   .icon-btn { 
-    background: none; border: none; color: var(--fg); opacity: 0.6; cursor: pointer; padding: 4px; border-radius: 4px;
-    display: flex; align-items: center; justify-content: center; transition: all 0.2s;
+    background: none; border: none; color: var(--fg); opacity: 0.5; cursor: pointer; padding: 5px; border-radius: 6px;
+    display: flex; align-items: center; justify-content: center; transition: all 0.15s ease;
   }
-  .icon-btn:hover { opacity: 1; background: var(--vscode-toolbar-hoverBackground); }
+  .icon-btn:hover { opacity: 1; background: var(--accent-glow); color: var(--accent); }
   
   /* Messages Area */
   #messages { 
@@ -235,25 +260,27 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
   .msg.user { align-self: flex-end; }
   .msg.assistant { align-self: flex-start; }
   .bubble { 
-    padding: 8px 12px; 
-    border-radius: 8px; 
+    padding: 10px 14px; 
+    border-radius: 12px; 
     font-size: 13px; 
-    line-height: 1.5;
+    line-height: 1.55;
     word-break: break-word;
     overflow-wrap: anywhere;
     white-space: pre-wrap;
+    animation: fadeIn 0.2s ease;
   }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
   .user .bubble { 
     background: var(--vscode-button-background); 
     color: var(--vscode-button-foreground); 
-    border-bottom-right-radius: 2px;
+    border-bottom-right-radius: 3px;
   }
   .assistant .bubble { 
     background: var(--vscode-editor-background); 
     color: var(--fg); 
     border: 1px solid var(--border);
-    border-bottom-left-radius: 2px;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+    border-bottom-left-radius: 3px;
+    box-shadow: 0 1px 6px rgba(0,0,0,0.08);
   }
 
   /* Composer */
@@ -306,17 +333,67 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
     background: var(--bg);
     color: var(--fg);
   }
+
+  /* File Tags */
+  #file-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  #file-tags:empty { display: none; }
+  .file-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--accent-glow);
+    color: var(--accent);
+    font-size: 11px;
+    font-family: var(--vscode-editor-font-family);
+    padding: 2px 8px;
+    border-radius: 10px;
+    border: 1px solid rgba(0,122,204,0.2);
+    animation: fadeIn 0.15s ease;
+  }
+  .file-tag .remove-tag {
+    cursor: pointer;
+    opacity: 0.6;
+    font-size: 13px;
+    line-height: 1;
+  }
+  .file-tag .remove-tag:hover { opacity: 1; }
   #send { 
     background: var(--vscode-button-background); 
     color: var(--vscode-button-foreground); 
     border: none; 
-    padding: 4px 12px; 
-    border-radius: 4px; 
-    font-weight: 500;
+    padding: 5px 14px; 
+    border-radius: 6px; 
+    font-weight: 600;
     font-size: 12px;
+    cursor: pointer;
+    transition: all 0.15s ease;
   }
-  #send:hover { background: var(--vscode-button-hoverBackground); }
-  #send:disabled { opacity: 0.5; cursor: not-allowed; }
+  #send:hover { background: var(--vscode-button-hoverBackground); transform: translateY(-1px); }
+  #send:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
+
+  /* Continue / Retry Button */
+  .continue-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+    padding: 6px 14px;
+    background: var(--accent);
+    color: #fff;
+    border: none;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    animation: fadeIn 0.3s ease;
+  }
+  .continue-btn:hover { filter: brightness(1.2); transform: translateY(-1px); }
+  .continue-btn svg { opacity: 0.9; }
 
   /* Settings Panel Overlay */
   #settings-panel {
@@ -365,8 +442,14 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
     overflow-wrap: anywhere;
     display: none;
     box-shadow: inset 0 2px 4px rgba(0,0,0,0.05);
+    max-height: 150px;
+    overflow-y: auto;
+    transition: max-height 0.3s ease;
   }
+  .reasoning-bubble::-webkit-scrollbar { width: 4px; }
+  .reasoning-bubble::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 4px; }
   .reasoning-bubble.active { display: block; }
+  .reasoning-bubble.collapsed { max-height: 0; padding: 0 10px; border: none; margin: 0; overflow: hidden; }
   .reasoning-header { 
     font-size: 10px; 
     font-weight: 600;
@@ -391,20 +474,66 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
 
   /* Tool Actions & Activity */
   .activity-log {
-    margin: 4px 0 8px;
-    padding: 6px 10px;
-    background: rgba(0,0,0,0.2);
-    border-radius: 4px;
+    margin: 2px 0;
+    padding: 4px 8px;
     font-size: 11px;
     display: flex;
     align-items: center;
-    gap: 8px;
-    border-left: 2px solid var(--accent);
+    gap: 6px;
+    opacity: 0.7;
+    font-family: var(--vscode-editor-font-family);
   }
-  .activity-log.success { border-left-color: #48c774; }
-  .activity-log.failure { border-left-color: #ff3860; }
-  .activity-icon { font-size: 12px; }
-  .activity-text { opacity: 0.8; font-family: var(--vscode-editor-font-family); }
+  .activity-log.success { color: var(--success); }
+  .activity-log.failure { color: var(--danger); }
+
+  /* Expandable Activity Groups */
+  .activity-group {
+    margin: 6px 0;
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .activity-group-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+    border-radius: 6px;
+    transition: background 0.15s;
+    color: var(--fg);
+    opacity: 0.75;
+  }
+  .activity-group-header:hover { opacity: 1; background: rgba(255,255,255,0.04); }
+  .activity-group-header .ag-chevron {
+    font-size: 10px;
+    transition: transform 0.2s;
+    opacity: 0.5;
+  }
+  .activity-group-header.expanded .ag-chevron { transform: rotate(90deg); }
+  .activity-group-content {
+    max-height: 0;
+    overflow: hidden;
+    transition: max-height 0.25s ease;
+    padding-left: 20px;
+  }
+  .activity-group-content.open { max-height: 600px; }
+  .activity-group-item {
+    font-size: 11px;
+    opacity: 0.55;
+    padding: 3px 8px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--vscode-editor-font-family);
+  }
+  .generating-indicator {
+    font-size: 12px;
+    opacity: 0.5;
+    padding: 4px 0;
+    font-style: italic;
+  }
 
   /* Proposal Card */
   .proposal-card {
@@ -416,9 +545,7 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
   }
   .proposal-header { font-weight: 600; margin-bottom: 8px; font-size: 12px; display: flex; align-items: center; gap: 6px; }
 
-  /* Utils */
   .hidden { display: none !important; }
-  #debug-log { position: fixed; bottom: 0; left: 0; right: 0; font-size: 9px; color: #888; background: var(--bg); padding: 2px 16px; opacity: 0.5; pointer-events: none; }
   
   /* Typing Indicator */
   .typing { display: flex; gap: 4px; padding: 4px 8px; }
@@ -426,12 +553,62 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
   .dot:nth-child(2) { animation-delay: 0.2s; }
   .dot:nth-child(3) { animation-delay: 0.4s; }
   @keyframes blink { 0%, 100% { opacity: 0.4; } 50% { opacity: 1; } }
+
+  /* Terminal Card */
+  .terminal-card {
+    margin: 6px 0;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid rgba(255,255,255,0.06);
+    animation: fadeIn 0.2s ease;
+  }
+  .terminal-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    background: rgba(30,30,30,0.9);
+    font-size: 11px;
+    font-family: var(--vscode-editor-font-family);
+    color: rgba(255,255,255,0.5);
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+  }
+  .terminal-header .cmd-text {
+    color: rgba(255,255,255,0.8);
+    font-weight: 600;
+  }
+  .terminal-body {
+    background: rgba(20,20,20,0.95);
+    padding: 8px 12px;
+    font-size: 11px;
+    font-family: var(--vscode-editor-font-family);
+    color: rgba(255,255,255,0.7);
+    white-space: pre-wrap;
+    word-break: break-all;
+    max-height: 180px;
+    overflow-y: auto;
+    line-height: 1.5;
+  }
+  .terminal-body::-webkit-scrollbar { width: 4px; }
+  .terminal-body::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 4px; }
+  .terminal-status {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+    background: rgba(30,30,30,0.9);
+    font-size: 10px;
+    font-family: var(--vscode-editor-font-family);
+    border-top: 1px solid rgba(255,255,255,0.06);
+  }
+  .terminal-status.success { color: var(--success); }
+  .terminal-status.failure { color: var(--danger); }
 </style>
 </head>
 <body>
   <div id="header">
     <div class="title">
-      <span>AGENT RA v2.0</span>
+      <span>AGENT RA</span>
     </div>
     <div class="header-actions">
       <button class="icon-btn" title="Generate README" onclick="cmd('generateReadme')">
@@ -439,9 +616,6 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
       </button>
       <button class="icon-btn" title="Scan Project" onclick="cmd('scanProject')">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M14 7H9V2H7v5H2v2h5v5h2V9h5V7z"/></svg>
-      </button>
-      <button class="icon-btn" title="Clear History" onclick="cmd('clearMemory')">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M10 1H6L5 2H2v2h12V2h-3l-1-1zM3 5v9c0 1.1.9 2 2 2h6c1.1 0 2-.9 2-2V5H3zm2 9V7h1v7H5zm2 0V7h1v7H7zm2 0V7h1v7H9z"/></svg>
       </button>
       <button class="icon-btn" title="Settings" id="settings-toggle">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M9.1 1.1L8.8.8c-.4-.4-1-.4-1.4 0l-.3.3c-.4.4-.4 1 0 1.4l.1.1c.2.2.3.5.3.7 0 .3-.1.5-.3.7L5.1 6.1c-.2.2-.5.3-.7.3-.3 0-.5-.1-.7-.3l-.1-.1c-.4-.4-1-.4-1.4 0l-.3.3c-.4.4-.4 1 0 1.4l.3.3c.4.4 1 .4 1.4 0l.1-.1c.2-.2.5-.3.7-.3.3 0 .5.1.7.3l2.1 2.1c.2.2.3.5.3.7 0 .3-.1.5-.3.7l-.1.1c-.4.4-.4 1 0 1.4l.3.3c.4.4 1 .4 1.4 0l.3-.3c.4-.4.4-1 0-1.4l-.1-.1c-.2-.2-.3-.5-.3-.7 0-.3.1-.5.3-.7l2.1-2.1c.2-.2.5-.3.7-.3.3 0 .5.1.7.3l.1.1c.4.4 1 .4 1.4 0l.3-.3c.4-.4.4-1 0-1.4l-.3-.3c-.4-.4-1-.4-1.4 0l-.1.1c-.2.2-.5.3-.7.3-.3 0-.5-.1-.7-.3l-2.1-2.1c-.2-.2-.3-.5-.3-.7 0-.3.1-.5.3-.7l.1-.1c.4-.4.4-1 0-1.4z"/></svg>
@@ -458,8 +632,8 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
   <div id="settings-panel">
     <h3 style="margin: 0 0 10px 0; font-size: 14px;">Settings</h3>
     <div class="setting-item">
-      <label class="setting-label">OpenRouter API Key</label>
-      <input type="password" id="api-key-input" class="setting-input" placeholder="sk-or-v1-...">
+      <label class="setting-label">API Key</label>
+      <input type="password" id="api-key-input" class="setting-input" placeholder="sk-...">
     </div>
     <div class="setting-item">
       <label class="setting-label">Model ID</label>
@@ -469,37 +643,44 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
       <button class="btn-secondary" id="settings-cancel">Cancel</button>
       <button class="btn-primary" id="settings-save">Save Settings</button>
     </div>
+    <button class="btn-secondary" id="clear-memory-btn" style="margin-top:10px;width:100%;display:flex;align-items:center;justify-content:center;gap:6px;">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M10 1H6L5 2H2v2h12V2h-3l-1-1zM3 5v9c0 1.1.9 2 2 2h6c1.1 0 2-.9 2-2V5H3zm2 9V7h1v7H5zm2 0V7h1v7H7zm2 0V7h1v7H9z"/></svg>
+      Clear Memory
+    </button>
     <div style="font-size: 11px; opacity: 0.6; margin-top: 10px; line-height: 1.4;">
-      Get your key at <a href="https://openrouter.ai/keys" style="color: var(--accent);">openrouter.ai</a>. 
-      Common models: <code>openrouter/free</code>, <code>google/gemini-flash-1.5</code>, <code>anthropic/claude-3-sonnet</code>
+      Enter your API key and preferred model ID above.
     </div>
   </div>
 
   <div id="composer-container">
     <div id="composer">
+      <div id="file-tags"></div>
       <textarea id="input" placeholder="Ask Agent Ra..."></textarea>
       <div class="composer-footer">
-        <select class="model-select" id="current-model-display">
-          <option value="openrouter/free">openrouter/free (Auto)</option>
-          <option value="google/gemini-2.0-flash-exp:free">gemini-2.0-flash-exp:free</option>
-          <option value="google/gemini-2.0-pro-exp-02-05:free">gemini-2.0-pro-exp-02-05:free</option>
-          <option value="meta-llama/llama-3.3-70b-instruct:free">llama-3.3-70b-instruct:free</option>
-          <option value="qwen/qwen-2.5-72b-instruct:free">qwen-2.5-72b-instruct:free</option>
-          <option value="deepseek/deepseek-r1:free">deepseek-r1:free</option>
-          <option value="deepseek/deepseek-chat:free">deepseek-chat:free</option>
-          <option value="mistralai/mistral-nemo:free">mistral-nemo:free</option>
-          <option value="nvidia/llama-3.1-nemotron-70b-instruct:free">llama-3.1-nemotron-70b:free</option>
-        </select>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button class="icon-btn" id="mention-file-btn" title="Mention a file" style="opacity:0.5;padding:3px;">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M13.8 4.7L10.3 1.2C10.1 1.1 9.9 1 9.7 1H3.5C2.7 1 2 1.7 2 2.5v11C2 14.3 2.7 15 3.5 15h9c.8 0 1.5-.7 1.5-1.5V5.3c0-.2-.1-.4-.2-.6zM10 2.4l2.6 2.6H10V2.4zM13 13.5c0 .3-.2.5-.5.5h-9c-.3 0-.5-.2-.5-.5v-11c0-.3.2-.5.5-.5H9v4h4v7.5z"/></svg>
+          </button>
+          <select class="model-select" id="current-model-display">
+            <option value="openrouter/free">Auto (Free)</option>
+            <option value="google/gemma-4-31b-it:free">gemma-4-31b</option>
+            <option value="google/gemma-4-26b-a4b-it:free">gemma-4-26b</option>
+            <option value="meta-llama/llama-3.3-70b-instruct:free">llama-3.3-70b</option>
+            <option value="qwen/qwen3-coder:free">qwen3-coder</option>
+            <option value="qwen/qwen3-next-80b-a3b-instruct:free">qwen3-next-80b</option>
+            <option value="nvidia/nemotron-3-super-120b-a12b:free">nemotron-3-120b</option>
+            <option value="openai/gpt-oss-120b:free">gpt-oss-120b</option>
+            <option value="minimax/minimax-m2.5:free">minimax-m2.5</option>
+            <option value="nousresearch/hermes-3-llama-3.1-405b:free">hermes-3-405b</option>
+          </select>
+        </div>
         <button id="send">Send</button>
       </div>
     </div>
   </div>
 
-  <div id="debug-log">Log: Waiting...</div>
-
 <script>
   const vscode = acquireVsCodeApi();
-  const logEl = document.getElementById('debug-log');
   const input = document.getElementById('input');
   const messages = document.getElementById('messages');
   const sendBtn = document.getElementById('send');
@@ -511,6 +692,36 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
   const settingsSave = document.getElementById('settings-save');
   const apiKeyInput = document.getElementById('api-key-input');
   const modelInput = document.getElementById('model-input');
+  const fileTags = document.getElementById('file-tags');
+  const mentionBtn = document.getElementById('mention-file-btn');
+  let mentionedFiles = [];
+
+  mentionBtn.onclick = () => {
+    vscode.postMessage({ type: 'mentionFile' });
+  };
+
+  function addFileTag(path) {
+    if (mentionedFiles.includes(path)) return;
+    mentionedFiles.push(path);
+    const tag = document.createElement('span');
+    tag.className = 'file-tag';
+    const label = document.createTextNode('\uD83D\uDCC4 ' + path + ' ');
+    const removeBtn = document.createElement('span');
+    removeBtn.className = 'remove-tag';
+    removeBtn.textContent = '\u00d7';
+    removeBtn.onclick = function() {
+      mentionedFiles = mentionedFiles.filter(function(f) { return f !== path; });
+      tag.remove();
+    };
+    tag.appendChild(label);
+    tag.appendChild(removeBtn);
+    fileTags.appendChild(tag);
+  }
+
+  function removeFileTag(el, path) {
+    mentionedFiles = mentionedFiles.filter(function(f) { return f !== path; });
+    el.parentElement.remove();
+  }
 
   modelDisplay.addEventListener('change', () => {
     const newModel = modelDisplay.value;
@@ -519,6 +730,11 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
   });
 
   let isWorking = false;
+  let reasoningStartTime = null;
+  let currentExploreGroup = null;
+  let exploreCount = 0;
+  let currentStatusGroup = null;
+  let statusCount = 0;
 
   function setWorkingState(working) {
     isWorking = working;
@@ -533,11 +749,6 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
       input.focus();
     }
   }
-
-  function log(t) { 
-    if(logEl) logEl.textContent = '[JS] ' + t; 
-    vscode.postMessage({type:'log', text:t}); 
-  }
   
   function cmd(c) { 
     if (isWorking && c !== 'clearMemory') return;
@@ -549,21 +760,50 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
        messages.appendChild(div);
        messages.scrollTop = messages.scrollHeight;
     }
-    log('Cmd: ' + c); 
     vscode.postMessage({type:c}); 
+  }
+
+  function continueChat(btn) {
+    btn.remove();
+    setWorkingState(true);
+    vscode.postMessage({ type: 'chat', text: 'Continue from where you left off. If you were writing a file, output the full WRITE_FILE block now.' });
+  }
+
+  function createActivityGroup(label, icon) {
+    const group = document.createElement('div');
+    group.className = 'activity-group';
+    group.innerHTML = '<div class="activity-group-header" onclick="toggleGroup(this)"><span>' + icon + '</span><span class="ag-label">' + label + '</span><svg class="ag-chevron" width="10" height="10" viewBox="0 0 16 16" fill="currentColor"><path d="M4.646 1.646a.5.5 0 0 1 .708 0l6 6a.5.5 0 0 1 0 .708l-6 6a.5.5 0 0 1-.708-.708L10.293 8 4.646 2.354a.5.5 0 0 1 0-.708z"/></svg></div><div class="activity-group-content"></div>';
+    return group;
+  }
+
+  function toggleGroup(header) {
+    header.classList.toggle('expanded');
+    header.nextElementSibling.classList.toggle('open');
+  }
+
+  function addGroupItem(group, text) {
+    const content = group.querySelector('.activity-group-content');
+    const item = document.createElement('div');
+    item.className = 'activity-group-item';
+    item.textContent = text;
+    content.appendChild(item);
+  }
+
+  function updateGroupLabel(group, text) {
+    group.querySelector('.ag-label').textContent = text;
   }
 
   function appendAssistantBubble() {
     const div = document.createElement('div');
     div.className = 'msg assistant';
-    div.innerHTML = '<div class="reasoning-header hidden" onclick="toggleReasoning(this)"><span>Thinking Process</span><svg class="chevron" width="10" height="10" viewBox="0 0 16 16" fill="currentColor"><path d="M4.646 1.646a.5.5 0 0 1 .708 0l6 6a.5.5 0 0 1 0 .708l-6 6a.5.5 0 0 1-.708-.708L10.293 8 4.646 2.354a.5.5 0 0 1 0-.708z"/></svg></div><div class="reasoning-bubble"></div><div class="bubble-content"></div>';
+    div.innerHTML = '<div class="reasoning-header hidden" onclick="toggleReasoning(this)"><span class="reasoning-label">Thinking</span><svg class="chevron" width="10" height="10" viewBox="0 0 16 16" fill="currentColor"><path d="M4.646 1.646a.5.5 0 0 1 .708 0l6 6a.5.5 0 0 1 0 .708l-6 6a.5.5 0 0 1-.708-.708L10.293 8 4.646 2.354a.5.5 0 0 1 0-.708z"/></svg></div><div class="reasoning-bubble"></div><div class="bubble-content"></div>';
     messages.appendChild(div);
     return div;
   }
 
   function toggleReasoning(header) {
     const bubble = header.nextElementSibling;
-    const isHidden = bubble.style.display === 'none' || !bubble.classList.contains('active');
+    bubble.classList.remove('collapsed');
     bubble.classList.toggle('active');
     header.classList.toggle('expanded');
   }
@@ -571,24 +811,36 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
   function sendMsg() {
     if (isWorking) return;
     const val = input.value.trim();
-    if (!val) return;
+    if (!val && mentionedFiles.length === 0) return;
     
-    log('Chat: ' + val.substring(0, 20) + '...');
-    
+    // Build message with mentioned files
+    let fullText = val;
+    if (mentionedFiles.length > 0) {
+      const fileCtx = mentionedFiles.map(f => '[File: ' + f + ']').join(' ');
+      fullText = fileCtx + String.fromCharCode(10) + val;
+    }
+
     const div = document.createElement('div');
     div.className = 'msg user';
     div.innerHTML = '<div class="bubble"></div>';
     div.querySelector('.bubble').textContent = val;
+    if (mentionedFiles.length > 0) {
+      const tagLine = document.createElement('div');
+      tagLine.style.cssText = 'font-size:10px;opacity:0.6;margin-top:4px;';
+      tagLine.textContent = '📎 ' + mentionedFiles.join(', ');
+      div.querySelector('.bubble').appendChild(tagLine);
+    }
     messages.appendChild(div);
     messages.scrollTop = messages.scrollHeight;
     
     input.value = '';
     input.style.height = 'auto';
+    mentionedFiles = [];
+    fileTags.innerHTML = '';
     setWorkingState(true);
-    vscode.postMessage({ type: 'chat', text: val });
+    vscode.postMessage({ type: 'chat', text: fullText });
   }
 
-  // Event Listeners
   sendBtn.onclick = sendMsg;
   input.onkeydown = (e) => { 
     if(e.keyCode === 13 && !e.shiftKey) { 
@@ -597,7 +849,6 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
     } 
   };
   
-  // Auto-resize textarea
   input.oninput = () => {
     input.style.height = 'auto';
     input.style.height = Math.min(input.scrollHeight, 200) + 'px';
@@ -621,6 +872,18 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
     settingsPanel.style.display = 'none';
   };
 
+  document.getElementById('clear-memory-btn').onclick = () => {
+    cmd('clearMemory');
+    settingsPanel.style.display = 'none';
+  };
+
+  function resetActivityGroups() {
+    currentExploreGroup = null;
+    exploreCount = 0;
+    currentStatusGroup = null;
+    statusCount = 0;
+  }
+
   function getOrAppendAssistant() {
     let last = messages.lastElementChild;
     if (!last || !last.classList.contains('assistant') || last.classList.contains('thinking-msg') || last.classList.contains('status-msg')) {
@@ -635,7 +898,6 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
       case 'chunk': {
         const last = getOrAppendAssistant();
         let content = last.querySelector('.bubble-content');
-        // If the last element is not a text bubble, create one
         if (!content.lastElementChild || !content.lastElementChild.classList.contains('bubble')) {
           const b = document.createElement('div');
           b.className = 'bubble';
@@ -646,17 +908,25 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
         break;
       }
       case 'reasoning': {
+        if (!reasoningStartTime) reasoningStartTime = Date.now();
         const last = getOrAppendAssistant();
         const header = last.querySelector('.reasoning-header');
         const bubble = last.querySelector('.reasoning-bubble');
         header.classList.remove('hidden');
+        bubble.classList.remove('collapsed');
         bubble.classList.add('active');
+        header.classList.add('expanded');
+        const elapsed = ((Date.now() - reasoningStartTime) / 1000).toFixed(0);
+        header.querySelector('.reasoning-label').textContent = 'Thinking for ' + elapsed + 's';
         bubble.textContent += m.text;
-        messages.scrollTop = messages.scrollHeight;
+        // Auto-scroll within the reasoning bubble
+        bubble.scrollTop = bubble.scrollHeight;
         break;
       }
       case 'thinking': {
         setWorkingState(true);
+        reasoningStartTime = null;
+        resetActivityGroups();
         const div = document.createElement('div');
         div.className = 'msg assistant thinking-msg';
         div.innerHTML = '<div class="bubble typing"><div class="dot"></div><div class="dot"></div><div class="dot"></div></div>';
@@ -680,14 +950,16 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
         break;
       }
       case 'status': {
-        const div = document.createElement('div');
-        div.className = 'msg assistant status-msg';
-        div.style.fontSize = '11px';
-        div.style.opacity = '0.6';
-        div.style.fontStyle = 'italic';
-        div.style.margin = '4px 0';
-        div.textContent = m.text;
-        messages.appendChild(div);
+        const last = getOrAppendAssistant();
+        const content = last.querySelector('.bubble-content');
+        if (!currentStatusGroup) {
+          currentStatusGroup = createActivityGroup('1 action', '⚡');
+          statusCount = 0;
+          content.appendChild(currentStatusGroup);
+        }
+        statusCount++;
+        updateGroupLabel(currentStatusGroup, statusCount + (statusCount === 1 ? ' action' : ' actions'));
+        addGroupItem(currentStatusGroup, m.text);
         messages.scrollTop = messages.scrollHeight;
         break;
       }
@@ -698,38 +970,55 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
         if (m.action === 'file_proposed') {
           const card = document.createElement('div');
           card.className = 'proposal-card';
-          card.innerHTML = \`
-            <div class="proposal-header">
-              <span>📝 File Update Proposed</span>
-            </div>
-            <div style="font-size: 11px; font-family: var(--vscode-editor-font-family); opacity: 0.8; margin-bottom: 10px;">\${m.path}</div>
-            <div class="action-footer">
-              <button class="btn-primary" style="padding: 4px 10px;" onclick="vscode.postMessage({type:'openProposal', proposalId:'\${m.proposalId}'})">View Diff</button>
-              <button class="btn-primary" style="padding: 4px 10px; background: #48c774;" onclick="vscode.postMessage({type:'acceptProposal', proposalId:'\${m.proposalId}'})">Accept</button>
-              <button class="btn-secondary" style="padding: 4px 10px;" onclick="vscode.postMessage({type:'rejectProposal', proposalId:'\${m.proposalId}'})">Reject</button>
-            </div>
-          \`;
+          var hdr = document.createElement('div');
+          hdr.className = 'proposal-header';
+          hdr.textContent = 'File Update Proposed';
+          card.appendChild(hdr);
+          var pathEl = document.createElement('div');
+          pathEl.style.cssText = 'font-size:11px;font-family:var(--vscode-editor-font-family);opacity:0.8;margin-bottom:10px;';
+          pathEl.textContent = m.path || '';
+          card.appendChild(pathEl);
+          var footer = document.createElement('div');
+          footer.className = 'action-footer';
+          var viewBtn = document.createElement('button');
+          viewBtn.className = 'btn-primary';
+          viewBtn.style.padding = '4px 10px';
+          viewBtn.textContent = 'View Diff';
+          viewBtn.onclick = function() { vscode.postMessage({type:'openProposal', proposalId: m.proposalId}); };
+          var accBtn = document.createElement('button');
+          accBtn.className = 'btn-primary';
+          accBtn.style.cssText = 'padding:4px 10px;background:#48c774;';
+          accBtn.textContent = 'Accept';
+          accBtn.onclick = function() { vscode.postMessage({type:'acceptProposal', proposalId: m.proposalId}); };
+          var rejBtn = document.createElement('button');
+          rejBtn.className = 'btn-secondary';
+          rejBtn.style.padding = '4px 10px';
+          rejBtn.textContent = 'Reject';
+          rejBtn.onclick = function() { vscode.postMessage({type:'rejectProposal', proposalId: m.proposalId}); };
+          footer.appendChild(viewBtn);
+          footer.appendChild(accBtn);
+          footer.appendChild(rejBtn);
+          card.appendChild(footer);
           content.appendChild(card);
+        } else if (m.action === 'file_read' || m.action === 'scan') {
+          if (!currentExploreGroup) {
+            currentExploreGroup = createActivityGroup('Explored 1 file', '📂');
+            exploreCount = 0;
+            content.appendChild(currentExploreGroup);
+          }
+          exploreCount++;
+          updateGroupLabel(currentExploreGroup, 'Explored ' + exploreCount + (exploreCount === 1 ? ' file' : ' files'));
+          addGroupItem(currentExploreGroup, (m.action === 'scan' ? 'Scanned: ' : 'Read: ') + (m.path || m.text || ''));
+        } else if (m.action === 'command_run') {
+          // Legacy fallback - new flow uses separate command_request/output/run events
+          const log = document.createElement('div');
+          log.className = 'activity-log ' + (m.success ? 'success' : 'failure');
+          log.textContent = (m.success ? '✓ ' : '✗ ') + 'command: ' + (m.text || m.path || '');
+          content.appendChild(log);
         } else {
           const log = document.createElement('div');
           log.className = 'activity-log ' + (m.success ? 'success' : 'failure');
-          
-          let iconSvg = '';
-          if (m.action === 'command_run') {
-             iconSvg = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M2.5 1h11c.8 0 1.5.7 1.5 1.5v11c0 .8-.7 1.5-1.5 1.5h-11C1.7 15 1 14.3 1 13.5v-11C1 1.7 1.7 1 2.5 1zm0 1C2.2 2 2 2.2 2 2.5v11c0 .3.2.5.5.5h11c.3 0 .5-.2.5-.5v-11c0-.3-.2-.5-.5-.5h-11z"/><path d="M4.1 4.1l4 4-4 4 .7.7 4.7-4.7-4.7-4.7-.7.7zM9 11h4v1H9v-1z"/></svg>';
-          } else if (m.action === 'file_read') {
-             iconSvg = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M13.8 4.7L10.3 1.2C10.1 1.1 9.9 1 9.7 1H3.5C2.7 1 2 1.7 2 2.5v11C2 14.3 2.7 15 3.5 15h9c.8 0 1.5-.7 1.5-1.5V5.3c0-.2-.1-.4-.2-.6zM10 2.4l2.6 2.6H10V2.4zM13 13.5c0 .3-.2.5-.5.5h-9c-.3 0-.5-.2-.5-.5v-11c0-.3.2-.5.5-.5H9v4h4v7.5z"/></svg>';
-          } else {
-             iconSvg = m.success ? '✓' : '✗';
-          }
-
-          let displayAction = m.action.replace('_', ' ').toUpperCase();
-
-          log.innerHTML = \`
-            <span class="activity-icon" style="display:flex;">\${iconSvg}</span>
-            <span class="activity-text" style="font-weight:600; margin-right: 4px;">\${displayAction}:</span>
-            <span class="activity-text" style="word-break: break-all;">\${m.path || m.text || ''}</span>
-          \`;
+          log.textContent = (m.success ? '✓ ' : '✗ ') + (m.action || '').replace('_', ' ') + ': ' + (m.path || m.text || '');
           content.appendChild(log);
         }
         
@@ -740,23 +1029,64 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
         setWorkingState(false);
         const thinking = messages.querySelector('.thinking-msg');
         if (thinking) thinking.remove();
-        
-        const statusMsgs = messages.querySelectorAll('.status-msg');
-        statusMsgs.forEach(s => s.remove());
 
+        // Collapse reasoning with final time
         const last = messages.lastElementChild;
         if (last && last.classList.contains('assistant')) {
           const bubble = last.querySelector('.reasoning-bubble');
           const header = last.querySelector('.reasoning-header');
           if (bubble && bubble.textContent.length > 0) {
-             bubble.classList.remove('active');
-             if(header) header.classList.remove('expanded');
+            bubble.classList.add('collapsed');
+            bubble.classList.remove('active');
+            if(header) {
+              header.classList.remove('expanded');
+              if (reasoningStartTime) {
+                const secs = ((Date.now() - reasoningStartTime) / 1000).toFixed(0);
+                header.querySelector('.reasoning-label').textContent = 'Thought for ' + secs + 's';
+              }
+            }
           }
+        }
+        reasoningStartTime = null;
+        resetActivityGroups();
+        break;
+      }
+      case 'command_request': {
+        const last = getOrAppendAssistant();
+        const content = last.querySelector('.bubble-content');
+        const card = document.createElement('div');
+        card.className = 'terminal-card';
+        card.id = 'term-' + m.commandId;
+        card.innerHTML = '<div class="terminal-header"><span>\$</span> <span class="cmd-text">' + (m.text || '') + '</span></div><div class="terminal-body"></div>';
+        content.appendChild(card);
+        messages.scrollTop = messages.scrollHeight;
+        break;
+      }
+      case 'command_output': {
+        const card = document.getElementById('term-' + m.commandId);
+        if (card) {
+          const body = card.querySelector('.terminal-body');
+          body.textContent += m.text;
+          body.scrollTop = body.scrollHeight;
+        }
+        messages.scrollTop = messages.scrollHeight;
+        break;
+      }
+      case 'command_run': {
+        const card = document.getElementById('term-' + m.commandId);
+        if (card) {
+          const status = document.createElement('div');
+          status.className = 'terminal-status ' + (m.success ? 'success' : 'failure');
+          status.textContent = m.success ? '✓ Completed' : '✗ Failed';
+          card.appendChild(status);
         }
         break;
       }
       case 'settings': {
-        if (m.hasApiKey) apiKeyInput.placeholder = '••••••••••••••••';
+        if (m.hasApiKey) {
+          apiKeyInput.value = '';
+          apiKeyInput.placeholder = m.maskedKey || '••••••••';
+        }
         if (m.model) {
           modelInput.value = m.model;
           let optionExists = false;
@@ -776,11 +1106,16 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
         break;
       }
       case 'settingsSaved': {
-        log('Settings saved successfully');
         break;
       }
       case 'cleared': {
         messages.innerHTML = '<div class="msg assistant"><div class="bubble">Memory cleared. How can I help?</div></div>';
+        resetActivityGroups();
+        break;
+      }
+      case 'fileMentioned': {
+        addFileTag(m.path);
+        input.focus();
         break;
       }
       case 'error': {
@@ -789,8 +1124,9 @@ export class AgentSidebarProvider implements vscode.WebviewViewProvider, vscode.
         if (thinking) thinking.remove();
         const div = document.createElement('div');
         div.className = 'msg assistant';
-        div.innerHTML = '<div class="bubble" style="color: var(--vscode-errorForeground); border-color: var(--vscode-errorForeground);">Error: ' + m.text + '</div>';
+        div.innerHTML = '<div class="bubble" style="color: var(--vscode-errorForeground); border-color: var(--vscode-errorForeground);">Error: ' + m.text + '</div><button class="continue-btn" onclick="continueChat(this)"><svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm0 12.5a5.5 5.5 0 1 1 0-11 5.5 5.5 0 0 1 0 11zM6 5v6l5-3-5-3z"/></svg>Continue</button>';
         messages.appendChild(div);
+        resetActivityGroups();
         break;
       }
     }

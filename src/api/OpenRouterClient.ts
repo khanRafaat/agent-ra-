@@ -26,7 +26,7 @@ function getConfig() {
   const model = STALE_FREE_MODELS.has(configuredModel)
     ? DEFAULT_MODEL
     : configuredModel || DEFAULT_MODEL;
-  const maxTokens = config.get<number>("maxTokens", 4096);
+  const maxTokens = config.get<number>("maxTokens", 16384);
   return { apiKey, model, maxTokens };
 }
 
@@ -38,7 +38,7 @@ export async function callOpenRouter(
 
   if (!apiKey) {
     throw new Error(
-      "No API key found. Open Settings → search 'Agent Ra' → set your OpenRouter API key."
+      "No API key found. Open Settings → search 'Agent Ra' → set your API key."
     );
   }
 
@@ -69,7 +69,7 @@ export async function callOpenRouter(
   }
 
   if (!response.body) {
-    throw new Error("No response body received from OpenRouter.");
+    throw new Error("No response body received.");
   }
 
   const reader = response.body.getReader();
@@ -117,7 +117,7 @@ export async function callOpenRouter(
   }
 
   if (!fullText.trim()) {
-    throw new Error("OpenRouter returned an empty response.");
+    throw new Error("Model returned an empty response.");
   }
 
   return fullText;
@@ -160,7 +160,7 @@ async function readJsonCompletion(
   const fullText = parsed.choices?.[0]?.message?.content || "";
 
   if (!fullText) {
-    throw new Error("OpenRouter returned an empty response.");
+    throw new Error("Model returned an empty response.");
   }
 
   onChunk(fullText, false);
